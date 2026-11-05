@@ -65,6 +65,36 @@ impl Palette {
         }
     }
 
+    /// Blue surfaces for the optional Spotify layout. Explicit palette files
+    /// still take precedence; these replace only the built-in base colours.
+    pub fn spotify(dark: bool) -> Self {
+        let mut palette = if dark { Self::dark() } else { Self::light() };
+        if dark {
+            palette.window = Color32::from_rgb(5, 12, 24);
+            palette.panel = Color32::from_rgb(7, 17, 35);
+            palette.surface = Color32::from_rgb(17, 29, 47);
+            palette.surface_hover = Color32::from_rgb(25, 42, 64);
+            palette.surface_active = Color32::from_rgb(36, 58, 82);
+            palette.outline = Color32::from_rgb(31, 48, 69);
+            palette.secondary = Color32::from_rgb(183, 196, 211);
+            palette.dim = Color32::from_rgb(137, 155, 176);
+            palette.accent = Color32::from_rgb(77, 157, 233);
+            palette.accent_hover = Color32::from_rgb(113, 181, 244);
+            palette.on_accent = Color32::from_rgb(3, 16, 33);
+            palette.overlay = Color32::from_rgb(20, 33, 53);
+        } else {
+            palette.window = Color32::from_rgb(249, 251, 255);
+            palette.panel = Color32::from_rgb(231, 238, 248);
+            palette.surface = Color32::from_rgb(225, 234, 247);
+            palette.surface_hover = Color32::from_rgb(212, 226, 243);
+            palette.surface_active = Color32::from_rgb(196, 217, 239);
+            palette.outline = Color32::from_rgb(200, 214, 232);
+            palette.accent = Color32::from_rgb(18, 104, 179);
+            palette.accent_hover = Color32::from_rgb(12, 83, 151);
+        }
+        palette
+    }
+
     pub fn light() -> Self {
         Self {
             dark: false,

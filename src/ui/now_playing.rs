@@ -28,18 +28,14 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
         PANEL_ID,
         theme::SIDE_PANEL_MIN_WIDTH..=560.0,
         app.settings.queue_width,
-        ui.available_width() - super::topbar::least_width(ui.ctx()),
+        ui.available_width() - super::page_min_width(app, ui.ctx()),
     );
     let panel = super::docked_panel(PANEL_ID, super::panels_on_left(app))
         .resizable(true)
         .default_size(app.settings.queue_width)
         .size_range(fit.range.clone())
         .show_separator_line(false)
-        .frame(
-            Frame::new()
-                .fill(palette.panel)
-                .inner_margin(Margin::symmetric(12, 12)),
-        );
+        .frame(super::side_frame(app).inner_margin(Margin::symmetric(12, 12)));
     let response = panel.show(ui, |ui| {
         // The panel sits where the Queue would, under the same controls.
         let window_controls =

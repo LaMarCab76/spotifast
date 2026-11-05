@@ -540,7 +540,6 @@ fn permute<T>(entries: &mut [T], order: &[usize]) {
 }
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
-    let palette = app.palette;
     let expanded_art = has_expanded_art(app);
     let floating_art = app.settings.sidebar_grid && expanded_art;
     // On the left, the traffic lights float over the top of the sidebar, so
@@ -561,7 +560,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         "sidebar",
         super::SIDEBAR_MIN_WIDTH..=600.0,
         app.settings.sidebar_width,
-        ui.available_width() - super::topbar::least_width(ui.ctx()) - beside,
+        ui.available_width() - super::page_min_width(app, ui.ctx()) - beside,
     );
     // The narrower margin is the one beside the resize handle.
     let (outer, inner) = (12, 8);
@@ -570,7 +569,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         .default_size(app.settings.sidebar_width)
         .size_range(fit.range.clone())
         .show_separator_line(false)
-        .frame(Frame::new().fill(palette.panel).inner_margin(Margin {
+        .frame(super::side_frame(app).inner_margin(Margin {
             left: if on_right { inner } else { outer },
             right: if on_right { outer } else { inner },
             top,
@@ -1046,35 +1045,37 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
     let page = app.page().clone();
     let locale = app.locale;
     ui.add_space(4.0);
-    if nav_row(
-        ui,
-        &palette,
-        Icon::House,
-        &gettext(locale, "Home"),
-        page == Page::Home,
-    )
-    .clicked()
-    {
-        app.actions.push(Action::Open(Page::Home));
+    if !app.spotify_layout() {
+        if nav_row(
+            ui,
+            &palette,
+            Icon::House,
+            &gettext(locale, "Home"),
+            page == Page::Home,
+        )
+        .clicked()
+        {
+            app.actions.push(Action::Open(Page::Home));
+        }
+        if nav_row(
+            ui,
+            &palette,
+            Icon::Search,
+            &gettext(locale, "Search"),
+            page == Page::Search,
+        )
+        .clicked()
+        {
+            app.actions.push(Action::FocusSearch);
+        }
+        ui.add_space(10.0);
+        ui.painter().hline(
+            ui.max_rect().x_range().shrink(4.0),
+            ui.cursor().top(),
+            egui::Stroke::new(1.0, palette.outline),
+        );
+        ui.add_space(10.0);
     }
-    if nav_row(
-        ui,
-        &palette,
-        Icon::Search,
-        &gettext(locale, "Search"),
-        page == Page::Search,
-    )
-    .clicked()
-    {
-        app.actions.push(Action::FocusSearch);
-    }
-    ui.add_space(10.0);
-    ui.painter().hline(
-        ui.max_rect().x_range().shrink(4.0),
-        ui.cursor().top(),
-        egui::Stroke::new(1.0, palette.outline),
-    );
-    ui.add_space(10.0);
 
     let filter_id = egui::Id::new("sidebar-filter");
     let mut filter = ui

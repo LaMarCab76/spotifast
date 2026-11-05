@@ -1993,6 +1993,26 @@ impl App {
             .flatten()
     }
 
+    /// Colours follow the selected layout across connection and presentation
+    /// changes, so a temporary screen cannot replay the theme reveal.
+    fn spotify_palette(&self) -> bool {
+        self.settings.interface_layout == crate::settings::InterfaceLayout::Spotify
+            && !self.settings.winamp_window
+    }
+
+    /// The optional composition only belongs to the normal main window.
+    pub fn spotify_layout(&self) -> bool {
+        #[cfg(feature = "milkdrop")]
+        if self.immersive() {
+            return false;
+        }
+        self.spotify_palette()
+            && self.lyrics_fullscreen.is_none()
+            && self.is_connected()
+            && self.user.is_some()
+            && self.soloist_view() == SoloistView::App
+    }
+
     /// The built-in sink or an audible processing route from our Soloist child.
     pub fn audio_processing_available(&self) -> bool {
         !self.settings.soloist_enabled || (self.soloist_audio && !cfg!(target_os = "windows"))
@@ -5593,7 +5613,9 @@ impl App {
         }
         let dark = ctx.theme() == egui::Theme::Dark;
         let palette = self.custom_palette(dark).unwrap_or_else(|| {
-            if dark {
+            if self.spotify_palette() {
+                Palette::spotify(dark)
+            } else if dark {
                 Palette::dark()
             } else {
                 Palette::light()
@@ -13561,6 +13583,12 @@ impl App {
                     .sidebar_order
                     .retain(|key| !self.settings.pinned_contexts.contains(key));
                 self.mark_settings_dirty();
+            }
+            Action::SetInterfaceLayout(layout) => {
+                self.settings.interface_layout = layout;
+                self.mark_settings_dirty();
+                self.apply_theme(ctx);
+                ctx.request_repaint();
             }
             Action::SetTheme(choice) => {
                 self.settings.theme = choice;
@@ -24973,6 +25001,35 @@ mod tests {
         assert_eq!(app.resume_track.as_deref(), Some("spotify:track:playing"));
         assert_eq!(app.resume_position_ms, 123_000);
         std::fs::remove_dir_all(app.dirs.config.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn spotify_palette_survives_temporary_views_and_connection_states() {
+        let mut app = headless_app();
+        let ctx = egui::Context::default();
+        ctx.set_theme(egui::ThemePreference::Dark);
+        app.settings.interface_layout = crate::settings::InterfaceLayout::Spotify;
+        app.settings.theme = ThemeChoice::Dark;
+        app.reveal_theme_changes = false;
+        // Startup has not loaded an authenticated account yet.
+        app.apply_theme(&ctx);
+        let blue = Palette::spotify(true);
+        assert_eq!(app.palette, blue);
+        app.reveal_theme_changes = true;
+        app.lyrics_fullscreen = Some(false);
+        app.apply_theme(&ctx);
+        assert_eq!(app.palette, blue);
+        app.lyrics_fullscreen = None;
+        app.auth = AuthStatus::Connecting;
+        app.apply_theme(&ctx);
+        assert_eq!(app.palette, blue);
+        app.auth = AuthStatus::Starting;
+        app.settings.soloist_enabled = true;
+        app.soloist_status = crate::soloist::Status::Starting;
+        app.apply_theme(&ctx);
+        assert_eq!(app.palette, blue);
+        assert!(!app.theme_transition.holding(&ctx));
+        app.backend.shutdown();
     }
 
     /// Follow system shows the chosen light palette in light mode and the

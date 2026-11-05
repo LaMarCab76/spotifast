@@ -186,6 +186,34 @@ impl ThemeChoice {
     }
 }
 
+/// The main window's composition, independent of its light or dark colours.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InterfaceLayout {
+    #[default]
+    Classic,
+    Spotify,
+}
+
+impl InterfaceLayout {
+    pub const ALL: [Self; 2] = [Self::Classic, Self::Spotify];
+
+    pub fn label(self, locale: crate::i18n::Locale) -> std::borrow::Cow<'static, str> {
+        match self {
+            Self::Classic => crate::i18n::gettext(locale, "Classic"),
+            Self::Spotify => "Spotify".into(),
+        }
+    }
+}
+
+/// Read an unrecognized layout without losing unrelated preferences.
+fn read_interface_layout<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<InterfaceLayout, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
 /// How outbound HTTP traffic reaches the network.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -297,6 +325,9 @@ pub struct Settings {
     /// `spotify:local:` songs play from; `None` plays none.
     pub local_files_folder: Option<String>,
     pub theme: ThemeChoice,
+    /// Optional Spotify-style main window. Old files keep the classic layout.
+    #[serde(default, deserialize_with = "read_interface_layout")]
+    pub interface_layout: InterfaceLayout,
     /// The interface language; older files without it follow the system.
     pub language: LanguageChoice,
     /// Filename selected from the local themes directory.
@@ -516,6 +547,7 @@ impl Default for Settings {
             audio_cache: true,
             audio_cache_mb: 1024,
             theme: ThemeChoice::System,
+            interface_layout: InterfaceLayout::Classic,
             language: LanguageChoice::System,
             custom_theme: None,
             custom_theme_cache: None,
@@ -1031,6 +1063,37 @@ impl ManualProxy {
 #[cfg(test)]
 mod tests {
     use super::Settings;
+
+    #[test]
+    fn interface_layout_preserves_old_and_future_profiles() {
+        use super::InterfaceLayout;
+        for value in [
+            serde_json::Value::Null,
+            serde_json::json!("future"),
+            serde_json::json!(42),
+            serde_json::json!({}),
+        ] {
+            let settings: Settings = serde_json::from_value(serde_json::json!({
+                "interface_layout": value, "volume": 37, "panel_side": "left"
+            }))
+            .unwrap();
+            assert_eq!(settings.interface_layout, InterfaceLayout::Classic);
+            assert_eq!(settings.volume, 37);
+            assert_eq!(settings.panel_side, super::PanelSide::Left);
+        }
+        let old: Settings = serde_json::from_str(r#"{"volume":37}"#).unwrap();
+        assert_eq!(old.interface_layout, InterfaceLayout::Classic);
+        for layout in InterfaceLayout::ALL {
+            let settings = Settings {
+                interface_layout: layout,
+                ..old.clone()
+            };
+            let saved: Settings =
+                serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+            assert_eq!(saved.interface_layout, layout);
+            assert_eq!(saved.volume, 37);
+        }
+    }
 
     #[test]
     fn new_profiles_follow_the_system_and_saved_choices_are_preserved() {

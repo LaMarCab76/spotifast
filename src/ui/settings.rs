@@ -1230,6 +1230,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 
     let appearance = gettext(locale, "Appearance");
+    let layout_title = gettext(locale, "Layout");
     let theme_title = gettext(locale, "Theme");
     let theme_guide = gettext(locale, "How to make a theme");
     let themes_folder = gettext(locale, "Open themes folder");
@@ -1372,6 +1373,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 "Where Now playing, the queue, lyrics and listening activity open. Your library takes the other side.",
             ),
         ),
+        RowText::new(
+            layout_title.clone(),
+            gettext(locale, "Classic keeps the original window. Spotify places search above the library and page, with blue surfaces."),
+        ),
     ];
     for index in [8, 9, 10] {
         appearance_rows[index].available &= visualizers;
@@ -1379,6 +1384,39 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if section_matches(&needle, &appearance, &appearance_rows) {
         any_visible = true;
         section(ui, &palette, &appearance, |ui| {
+            filtered_row(
+                ui,
+                &palette,
+                &needle,
+                &appearance,
+                &appearance_rows[15],
+                |ui| {
+                    egui::ComboBox::from_id_salt("interface-layout")
+                        .selected_text(app.settings.interface_layout.label(locale).as_ref())
+                        .width(200.0_f32.min(ui.available_width()))
+                        .show_ui(ui, |ui| {
+                            for layout in crate::settings::InterfaceLayout::ALL {
+                                if ui
+                                    .selectable_label(
+                                        app.settings.interface_layout == layout,
+                                        layout.label(locale).as_ref(),
+                                    )
+                                    .clicked()
+                                {
+                                    app.actions.push(Action::SetInterfaceLayout(layout));
+                                }
+                            }
+                        })
+                        .response
+                        .widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::ComboBox,
+                                ui.is_enabled(),
+                                layout_title.as_ref(),
+                            )
+                        });
+                },
+            );
             // Wide enough for the theme's two buttons side by side.
             let theme_buttons_width = theme::soft_button_width(ui, &theme_guide)
                 + theme::soft_button_width(ui, &themes_folder)

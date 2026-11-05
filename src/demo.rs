@@ -1356,6 +1356,9 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
             "queue" => app.show_queue_panel = true,
             "panels-left" => app.settings.panel_side = crate::settings::PanelSide::Left,
             "now-playing" => app.show_now_playing_panel = true,
+            "spotify-layout" => {
+                app.settings.interface_layout = crate::settings::InterfaceLayout::Spotify;
+            }
             "no-podcasts" => app.settings.show_podcasts = false,
             "friends" => {
                 app.show_friends_panel = true;
@@ -2047,6 +2050,140 @@ mod tests {
         // These frames never advance the clock or take pictures.
         app.reveal_theme_changes = false;
         (ctx, app)
+    }
+
+    #[test]
+    fn interface_layout_switch_preserves_panels_playback_and_explicit_colours() {
+        use crate::settings::{InterfaceLayout, PanelSide, ThemeChoice};
+        use crate::theme::Palette;
+        let (ctx, mut app) = accessible_app("layout-switch");
+        app.settings.panel_side = PanelSide::Left;
+        app.show_now_playing_panel = true;
+        app.settings.sidebar_width = 280.0;
+        app.settings.queue_width = 300.0;
+        app.apply(Action::SetTheme(ThemeChoice::Dark), &ctx);
+        let uri = app.now_playing().unwrap().uri;
+        let query = app.search.query.clone();
+        app.apply(Action::SetInterfaceLayout(InterfaceLayout::Spotify), &ctx);
+        assert!(app.spotify_layout());
+        assert_eq!(app.palette, Palette::spotify(true));
+        for left in [false, true] {
+            assert_eq!(
+                crate::ui::corner_header(&app, left),
+                crate::ui::Header::TopBar
+            );
+        }
+        assert!(app.show_now_playing_panel);
+        assert_eq!(app.settings.panel_side, PanelSide::Left);
+        assert_eq!(app.settings.sidebar_width, 280.0);
+        assert_eq!(app.settings.queue_width, 300.0);
+        assert_eq!(app.now_playing().unwrap().uri, uri);
+        assert_eq!(app.search.query, query);
+        assert!(app.settings.accent_from_art);
+        app.apply(Action::SetTheme(ThemeChoice::Light), &ctx);
+        assert_eq!(app.palette, Palette::spotify(false));
+        let custom = crate::theme::CustomTheme {
+            filename: "Own.json".into(),
+            palette: Palette::light(),
+        };
+        app.settings.custom_theme = Some(custom.filename.clone());
+        app.settings.custom_theme_cache = Some(custom.clone());
+        app.apply(Action::SetInterfaceLayout(InterfaceLayout::Classic), &ctx);
+        assert_eq!(app.palette, custom.palette);
+        app.apply(Action::SetInterfaceLayout(InterfaceLayout::Spotify), &ctx);
+        assert_eq!(app.palette, custom.palette);
+        app.lyrics_fullscreen = Some(false);
+        assert!(!app.spotify_layout());
+        app.lyrics_fullscreen = None;
+        app.settings.winamp_window = true;
+        assert!(!app.spotify_layout());
+        app.settings.winamp_window = false;
+        app.apply(Action::SetInterfaceLayout(InterfaceLayout::Classic), &ctx);
+        assert!(!app.spotify_layout());
+        assert_eq!(app.now_playing().unwrap().uri, uri);
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn interface_layout_narrow_home_keeps_quick_access_names_readable() {
+        let (ctx, mut app) = accessible_app("layout-home-narrow");
+        app.apply(
+            Action::SetInterfaceLayout(crate::settings::InterfaceLayout::Spotify),
+            &ctx,
+        );
+        let size = egui::vec2(360.0, 1800.0);
+        view_frame_sized(&ctx, &mut app, vec![], crate::ui::home::show, size);
+        let text = view_frame_sized(&ctx, &mut app, vec![], crate::ui::home::show, size);
+        let first = text
+            .iter()
+            .find(|(s, _)| s == "Late night focus")
+            .unwrap()
+            .1;
+        let second = text.iter().find(|(s, _)| s == "Sapien").unwrap().1;
+        assert!(
+            second.top() > first.bottom(),
+            "narrow quick access tiles use separate rows"
+        );
+        assert!(first.right() < size.x, "the name fits its tile");
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn interface_layout_toolbar_keeps_search_accessible_beside_open_panels() {
+        use crate::settings::{InterfaceLayout, PanelSide, ThemeChoice};
+        for layout in InterfaceLayout::ALL {
+            for size in [
+                egui::vec2(1440.0, 900.0),
+                egui::vec2(1000.0, 720.0),
+                egui::vec2(760.0, 640.0),
+            ] {
+                let (ctx, mut app) = accessible_app("layout-search");
+                app.apply(Action::SetTheme(ThemeChoice::Dark), &ctx);
+                app.apply(Action::SetInterfaceLayout(layout), &ctx);
+                app.show_now_playing_panel = true;
+                for side in [PanelSide::Right, PanelSide::Left] {
+                    app.settings.panel_side = side;
+                    for _ in 0..2 {
+                        view_frame_sized(&ctx, &mut app, vec![], |app, ui| app.frame_ui(ui), size);
+                    }
+                    let search = ctx.read_response(egui::Id::new("global-search")).unwrap();
+                    assert!(search.rect.is_positive());
+                    assert!(
+                        search.rect.left() >= 0.0 && search.rect.right() <= size.x,
+                        "{layout:?} {size:?}: {:?}",
+                        search.rect
+                    );
+                    if layout == InterfaceLayout::Spotify {
+                        assert!(search.rect.bottom() < 120.0);
+                        let text = view_frame_sized(
+                            &ctx,
+                            &mut app,
+                            vec![],
+                            |app, ui| app.frame_ui(ui),
+                            size,
+                        );
+                        if let Some((_, library)) =
+                            text.iter().find(|(label, _)| label == "Library")
+                        {
+                            assert!(library.top() > search.rect.bottom());
+                        }
+                    }
+                    app.apply(Action::FocusSearch, &ctx);
+                    view_frame_sized(&ctx, &mut app, vec![], |app, ui| app.frame_ui(ui), size);
+                    assert!(ctx.memory(|memory| memory.has_focus(egui::Id::new("global-search"))));
+                    view_frame_sized(
+                        &ctx,
+                        &mut app,
+                        vec![egui::Event::Text("New query".into())],
+                        |app, ui| app.frame_ui(ui),
+                        size,
+                    );
+                    assert!(app.search.query.ends_with("New query"));
+                    assert!(matches!(app.page(), Page::Search));
+                }
+                app.backend.shutdown();
+            }
+        }
     }
 
     /// #576: the Library heading never runs under the header's buttons. It

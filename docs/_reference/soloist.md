@@ -204,6 +204,15 @@ bit-perfect or as a DRM workaround.
 
 ### Native audio {#native-audio}
 
+**Settings → Spotify Soloist → Audio processing** shows whether the route is ready.
+While it waits, the row explains the platform requirements and links to this guide.
+Waiting does not establish that permission was denied: Soloist may be paused or
+have no audio yet. On Mac, open **System Settings → Privacy & Security →
+Screen & System Audio Recording** and allow Spotifast to record system audio.
+This permission is used only for the managed Soloist process, never the system mix.
+A newly signed local build may need permission again. Use the newly built app
+bundle, since versions before 0.15 do not include the native route.
+
 Regular builds include native process capture on macOS 14.2 or newer and
 Windows build 20348 or newer (including Windows 11). On Mac, allow **System Audio
 Recording** for Spotifast, then play a song: a private Core Audio tap passes

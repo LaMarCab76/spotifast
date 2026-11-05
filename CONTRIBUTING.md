@@ -94,10 +94,13 @@ Full screen is the lyrics view: the cover, the player bar, and the lyrics when
 a song has them. It gets no further buttons, queue toggles, hints or a
 separate full-screen player.
 
-### One look
+### Main window layouts
 
-Spotifast has one appearance, tinted by the album's colours, in light and
-dark. It does not take alternative themes.
+This fork supports Classic and an optional Spotify-inspired layout under
+Settings → Appearance → Layout. Classic remains the default. Both layouts
+support light and dark mode, explicit palettes and album-art tinting. The
+layout selector is approved for this fork; additional appearance settings
+still follow the Settings policy below.
 
 ### Player bar buttons
 

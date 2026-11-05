@@ -92,6 +92,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             ),
         );
     }
+    if app.spotify_layout() {
+        // Outer card margins expose the window background, including in light mode.
+        ui.painter()
+            .rect_filled(ui.max_rect(), 0, app.palette.surface);
+        egui::Panel::top("spotify-header")
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(Frame::new().fill(app.palette.panel))
+            .show(ui, |ui| topbar::show(app, ui));
+    }
     player_bar::show(app, ui);
     if app.lyrics_fullscreen.is_some() {
         lyrics::fullscreen(app, ui);
@@ -135,6 +145,35 @@ fn main_min_width(page: f32, sidebar: bool, right_panel: bool) -> f32 {
     (sidebar + right + page).max(crate::window::MAIN_MIN_SIZE[0])
 }
 
+/// With a global toolbar, the page only needs room for its own content.
+const SPOTIFY_PAGE_MIN_WIDTH: f32 = 320.0;
+
+fn layout_min_width(spotify: bool, toolbar: f32, sidebar: bool, side_panel: bool) -> f32 {
+    if spotify {
+        main_min_width(SPOTIFY_PAGE_MIN_WIDTH, sidebar, side_panel).max(toolbar)
+    } else {
+        main_min_width(toolbar, sidebar, side_panel)
+    }
+}
+
+pub(crate) fn page_min_width(app: &App, ctx: &Context) -> f32 {
+    if app.spotify_layout() {
+        SPOTIFY_PAGE_MIN_WIDTH
+    } else {
+        topbar::least_width(ctx)
+    }
+}
+
+/// Cards share a small gap while Classic keeps its original panel frames.
+pub(crate) fn side_frame(app: &App) -> Frame {
+    let frame = Frame::new().fill(app.palette.panel);
+    if app.spotify_layout() {
+        frame.corner_radius(8).outer_margin(4)
+    } else {
+        frame
+    }
+}
+
 /// The sidebar's narrowest width.
 pub(crate) const SIDEBAR_MIN_WIDTH: f32 = 210.0;
 
@@ -152,7 +191,8 @@ fn keep_room_for_panels(app: &App, ctx: &Context) {
         return;
     }
     let panels = app.lyrics_fullscreen.is_none();
-    let width = main_min_width(
+    let width = layout_min_width(
+        app.spotify_layout(),
         topbar::least_width(ctx),
         panels && app.settings.sidebar_visible,
         panels && side_panel_open(app),
@@ -308,91 +348,98 @@ fn page_tint(app: &mut App) -> Option<Color32> {
 fn central(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let tint = page_tint(app);
-    egui::CentralPanel::default()
-        .frame(Frame::new().fill(palette.window))
-        .show(ui, |ui| {
-            let rect = ui.max_rect();
-            let page = app.page().clone();
-            let overview = matches!(
-                page,
-                Page::Home | Page::Search | Page::Settings | Page::Queue
-            );
-            // The wash belongs to the page's hero, so it scrolls away with
-            // it. The page's offset is known once it has been laid out, so
-            // the previous frame's serves.
-            let scrolled_id = Id::new(("page-scrolled", page.encode()));
-            let scrolled = ui
-                .ctx()
-                .data(|data| data.get_temp::<f32>(scrolled_id))
-                .unwrap_or(0.0);
-            let countdown = matches!(&page, Page::Album(id)
+    let spotify = app.spotify_layout();
+    let frame = Frame::new().fill(palette.window);
+    let frame = if spotify {
+        frame.corner_radius(8).outer_margin(4).inner_margin(8)
+    } else {
+        frame
+    };
+    egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+        let rect = ui.max_rect();
+        let page = app.page().clone();
+        let overview = matches!(
+            page,
+            Page::Home | Page::Search | Page::Settings | Page::Queue
+        );
+        // The wash belongs to the page's hero, so it scrolls away with
+        // it. The page's offset is known once it has been laid out, so
+        // the previous frame's serves.
+        let scrolled_id = Id::new(("page-scrolled", page.encode()));
+        let scrolled = ui
+            .ctx()
+            .data(|data| data.get_temp::<f32>(scrolled_id))
+            .unwrap_or(0.0);
+        let countdown = matches!(&page, Page::Album(id)
                 if app.album_pages.get(id).is_some_and(|page| page.prerelease.is_some()));
-            // Countdown pages own their hero gradient. The generic artwork wash
-            // otherwise leaves an unrelated color band behind the search bar.
-            if !countdown && let Some((top, bottom)) = header_wash(&palette, overview, tint) {
-                widgets::paint_vertical_gradient(ui, header_rect(rect, scrolled), top, bottom);
-            }
-            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-            // egui fades a scrolled page's edge into the panel's plain
-            // colour, which shows as a pale band over a cover's tint; the
-            // page casts a shadow under the header instead.
-            ui.spacing_mut().scroll.fade.strength = 0.0;
+        // Countdown pages own their hero gradient. The generic artwork wash
+        // otherwise leaves an unrelated color band behind the search bar.
+        if !countdown && let Some((top, bottom)) = header_wash(&palette, overview, tint) {
+            widgets::paint_vertical_gradient(ui, header_rect(rect, scrolled), top, bottom);
+        }
+        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+        // egui fades a scrolled page's edge into the panel's plain
+        // colour, which shows as a pale band over a cover's tint; the
+        // page casts a shadow under the header instead.
+        ui.spacing_mut().scroll.fade.strength = 0.0;
+        if !spotify {
             topbar::show(app, ui);
-            // One banner at a time: a song that will not play matters more
-            // than a slow app, which waits its turn.
-            if app.dialog.is_none() && page != Page::Settings {
-                if app.soloist_waiting() {
-                    soloist::banner(app, ui);
-                } else if app.audio_key_banner {
-                    audio_key_banner(app, ui);
-                } else if app.slow_banner {
-                    slow_banner(app, ui);
-                }
+        }
+        // One banner at a time: a song that will not play matters more
+        // than a slow app, which waits its turn.
+        if app.dialog.is_none() && page != Page::Settings {
+            if app.soloist_waiting() {
+                soloist::banner(app, ui);
+            } else if app.audio_key_banner {
+                audio_key_banner(app, ui);
+            } else if app.slow_banner {
+                slow_banner(app, ui);
             }
-            let page_key = page.encode();
-            let mut area = egui::ScrollArea::vertical()
-                .id_salt(("page", &page_key))
-                .auto_shrink([false, false]);
-            if let Some((_, offset)) = app.restore_scroll.take().filter(|(at, _)| *at == page_key) {
-                area = area.vertical_scroll_offset(offset);
-            }
-            let scroll = crate::autoscroll::show(ui, area, egui::Vec2b::new(false, true), |ui| {
-                Frame::new()
-                    .inner_margin(Margin {
-                        left: widgets::PAGE_PADDING as i8,
-                        right: widgets::PAGE_PADDING as i8,
-                        top: 4,
-                        bottom: 48,
-                    })
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        match page {
-                            Page::Home => home::show(app, ui),
-                            Page::TopSongs => collection::top_songs(app, ui),
-                            Page::NewReleases => new_releases::page(app, ui),
-                            Page::Search => search::show(app, ui),
-                            Page::LikedSongs => collection::liked(app, ui),
-                            Page::Albums | Page::Artists | Page::Podcasts | Page::Episodes => {
-                                library::show(app, ui, page)
-                            }
-                            Page::Playlist(id) => collection::playlist(app, ui, &id),
-                            Page::Album(id) => collection::album(app, ui, &id),
-                            Page::Artist(id) => artist::show(app, ui, &id),
-                            Page::Show(id) => show::show(app, ui, &id),
-                            Page::Radio(seed) => radio::radio(app, ui, &seed),
-                            Page::Queue => queue::page(app, ui),
-                            Page::Settings => settings::show(app, ui),
+        }
+        let page_key = page.encode();
+        let mut area = egui::ScrollArea::vertical()
+            .id_salt(("page", &page_key))
+            .auto_shrink([false, false]);
+        if let Some((_, offset)) = app.restore_scroll.take().filter(|(at, _)| *at == page_key) {
+            area = area.vertical_scroll_offset(offset);
+        }
+        let scroll = crate::autoscroll::show(ui, area, egui::Vec2b::new(false, true), |ui| {
+            Frame::new()
+                .inner_margin(Margin {
+                    left: widgets::PAGE_PADDING as i8,
+                    right: widgets::PAGE_PADDING as i8,
+                    top: 4,
+                    bottom: 48,
+                })
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    match page {
+                        Page::Home => home::show(app, ui),
+                        Page::TopSongs => collection::top_songs(app, ui),
+                        Page::NewReleases => new_releases::page(app, ui),
+                        Page::Search => search::show(app, ui),
+                        Page::LikedSongs => collection::liked(app, ui),
+                        Page::Albums | Page::Artists | Page::Podcasts | Page::Episodes => {
+                            library::show(app, ui, page)
                         }
-                    });
-                if app.dialog.is_none() && !app.show_devices {
-                    keys::scroll_page(ui);
-                }
-            });
-            app.page_scroll = Some((page_key, scroll.state.offset.y));
-            ui.ctx()
-                .data_mut(|data| data.insert_temp(scrolled_id, scroll.state.offset.y));
-            header_shadow(ui, scroll.inner_rect, scroll.state.offset.y, palette.dark);
+                        Page::Playlist(id) => collection::playlist(app, ui, &id),
+                        Page::Album(id) => collection::album(app, ui, &id),
+                        Page::Artist(id) => artist::show(app, ui, &id),
+                        Page::Show(id) => show::show(app, ui, &id),
+                        Page::Radio(seed) => radio::radio(app, ui, &seed),
+                        Page::Queue => queue::page(app, ui),
+                        Page::Settings => settings::show(app, ui),
+                    }
+                });
+            if app.dialog.is_none() && !app.show_devices {
+                keys::scroll_page(ui);
+            }
         });
+        app.page_scroll = Some((page_key, scroll.state.offset.y));
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(scrolled_id, scroll.state.offset.y));
+        header_shadow(ui, scroll.inner_rect, scroll.state.offset.y, palette.dark);
+    });
 }
 
 /// Where the "Why?" link of the slow-app banner leads.
@@ -696,6 +743,9 @@ fn corner_header_for(
 }
 
 pub(super) fn corner_header(app: &App, left_corner: bool) -> Header {
+    if app.spotify_layout() {
+        return Header::TopBar;
+    }
     corner_header_for(
         panels_on_left(app),
         app.settings.sidebar_visible,
@@ -945,6 +995,16 @@ mod window_chrome_tests {
                 "panels left {panels_left}, sidebar {sidebar}, queue {queue}, lyrics {lyrics}"
             );
         }
+    }
+
+    #[test]
+    fn global_toolbar_does_not_count_again_beside_the_panels() {
+        let classic = layout_min_width(false, 510.0, true, true);
+        let spotify = layout_min_width(true, 510.0, true, true);
+        assert_eq!(classic, main_min_width(510.0, true, true));
+        assert_eq!(spotify, main_min_width(SPOTIFY_PAGE_MIN_WIDTH, true, true));
+        assert!(spotify < classic);
+        assert_eq!(layout_min_width(true, 1400.0, true, true), 1400.0);
     }
 
     #[test]

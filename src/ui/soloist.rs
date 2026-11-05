@@ -787,9 +787,10 @@ const VERSION: usize = 2;
 const QUALITY: usize = 3;
 const ACCESS: usize = 4;
 const TURN_OFF: usize = 5;
+const AUDIO: usize = 6;
 
 /// What the Settings section's rows say, for drawing and for searching.
-pub(super) fn rows(app: &App) -> [RowText<'static>; 6] {
+pub(super) fn rows(app: &App) -> [RowText<'static>; 7] {
     let locale = app.locale;
     let enabled = app.settings.soloist_enabled;
     let supported = crate::soloist::install::supported();
@@ -838,7 +839,47 @@ pub(super) fn rows(app: &App) -> [RowText<'static>; 6] {
             ),
         )
         .when(enabled),
+        RowText::new(gettext(locale, "Audio processing"), audio_text(app)).when(enabled),
     ]
+}
+
+/// Readiness is distinct from account verification. No signal does not tell
+/// us whether permission is pending, denied, or the source is simply silent.
+fn audio_text(app: &App) -> Cow<'static, str> {
+    let locale = app.locale;
+    if app.soloist_audio {
+        if cfg!(target_os = "windows") {
+            gettext(
+                locale,
+                "Visualizers are ready for Soloist. Equalizer processing is unavailable on Windows; muting Soloist also stops its visualizers.",
+            )
+        } else {
+            gettext(
+                locale,
+                "The equalizer and visualizers are ready for this Soloist player. Output volume does not change the visualizers.",
+            )
+        }
+    } else if cfg!(all(target_os = "macos", feature = "soloist-native-audio")) {
+        gettext(
+            locale,
+            "Waiting for Soloist audio. On macOS 14.2 or newer, allow System Audio Recording for Spotifast in System Settings, then play a song. Ordinary playback remains available.",
+        )
+    } else if cfg!(target_os = "linux") {
+        gettext(
+            locale,
+            "Soloist needs a private PipeWire route for the equalizer and visualizers. Ordinary playback remains available without it.",
+        )
+    } else if cfg!(all(target_os = "windows", feature = "soloist-native-audio")) {
+        gettext(
+            locale,
+            "Waiting for Soloist audio capture. Windows build 20348 or newer is required for visualizers. Equalizer processing is unavailable.",
+        )
+    } else {
+        gettext(
+            locale,
+            "This build does not include native Soloist audio capture. Ordinary playback remains available without the equalizer and visualizers.",
+        )
+    }
 }
 
 fn status_text(app: &App) -> Cow<'static, str> {
@@ -901,7 +942,7 @@ pub(super) fn settings(
     ui: &mut egui::Ui,
     needle: &str,
     section: &str,
-    rows: &[RowText<'static>; 6],
+    rows: &[RowText<'static>; 7],
 ) {
     let palette = app.palette;
     let locale = app.locale;
@@ -921,6 +962,21 @@ pub(super) fn settings(
     }
     filtered_note(ui, &palette, needle, section, &rows[VERSION]);
     filtered_note(ui, &palette, needle, section, &rows[QUALITY]);
+    filtered_row(ui, &palette, needle, section, &rows[AUDIO], |ui| {
+        if !app.soloist_audio
+            && theme::soft_button(
+                ui,
+                &palette,
+                None,
+                &gettext(locale, "Audio setup guide"),
+                false,
+            )
+            .clicked()
+        {
+            app.actions
+                .push(Action::OpenUrl(format!("{GUIDE_URL}#native-audio")));
+        }
+    });
     filtered_row(ui, &palette, needle, section, &rows[ACCESS], |ui| {
         super::settings::spotify_access_control(app, ui);
     });

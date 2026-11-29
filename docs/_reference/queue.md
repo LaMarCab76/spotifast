@@ -16,6 +16,9 @@ based on, which opens the radio's page. Spotifast also remembers the
 collection when you start from a sorted or filtered view. The origin stays
 visible through pause and resume and while the same collection continues,
 even if a playback update omits the collection.
+On another device, the link follows the same song or a known next song from
+the view or queue. Starting an unrelated song on that device clears the
+link unless Spotify reports where the new song came from.
 
 These are the rules the app follows. The queue tests in `src/app.rs`
 check every one of them.

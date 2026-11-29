@@ -132,6 +132,10 @@ pub enum SignInProblem {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RemoteAction {
     Play,
+    /// Start a new playback selection. Echo its serial on either transport.
+    Start {
+        request: u64,
+    },
     Pause,
     Next,
     Previous,
@@ -379,6 +383,7 @@ pub enum ApiRequest {
     /// Shuffle on, then start the context, one after the other: sent as two
     /// independent requests they race, and shuffle sometimes lost.
     ShufflePlay {
+        request: u64,
         device_id: Option<String>,
         play: PlayRequest,
     },
@@ -1436,7 +1441,7 @@ impl Backend {
         if matches!(
             request,
             ApiRequest::Remote {
-                action: RemoteAction::Play,
+                action: RemoteAction::Play | RemoteAction::Start { .. },
                 ..
             } | ApiRequest::ShufflePlay { .. }
         ) {
@@ -6109,7 +6114,9 @@ async fn handle(
         } => {
             let device = device_id.as_deref();
             let result = match action {
-                RemoteAction::Play => routed!(play(device, play.as_ref())),
+                RemoteAction::Play | RemoteAction::Start { .. } => {
+                    routed!(play(device, play.as_ref()))
+                }
                 RemoteAction::Pause => routed!(pause(device)),
                 RemoteAction::Next => routed!(next(device)),
                 RemoteAction::Previous => routed!(previous(device)),
@@ -6120,14 +6127,18 @@ async fn handle(
             };
             ApiResponse::Remote { action, result }
         }
-        ApiRequest::ShufflePlay { device_id, play } => {
+        ApiRequest::ShufflePlay {
+            device_id,
+            play,
+            request,
+        } => {
             let device = device_id.as_deref();
             let result = match routed!(set_shuffle(true, device)) {
                 Ok(()) => routed!(play(device, Some(&play))),
                 Err(error) => Err(error),
             };
             ApiResponse::Remote {
-                action: RemoteAction::Play,
+                action: RemoteAction::Start { request },
                 result,
             }
         }
@@ -6246,7 +6257,11 @@ async fn over_connect(
                 result,
             }
         }
-        ApiRequest::ShufflePlay { device_id, play } => {
+        ApiRequest::ShufflePlay {
+            device_id,
+            play,
+            request,
+        } => {
             let to = connect.restricted_target(device_id.as_deref())?;
             let shuffle = crate::sonos::command_body(RemoteAction::Shuffle, None, 0, true, "")?;
             let start = crate::sonos::command_body(RemoteAction::Play, Some(play), 0, false, "")?;
@@ -6256,7 +6271,7 @@ async fn over_connect(
             })
             .await;
             ApiResponse::Remote {
-                action: RemoteAction::Play,
+                action: RemoteAction::Start { request: *request },
                 result,
             }
         }

@@ -373,6 +373,182 @@ fn output_picker(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
+fn jam_row(app: &mut App, ui: &mut egui::Ui) {
+    use crate::i18n::ngettext;
+    use crate::jam::{Failure, Operation};
+    let locale = app.locale;
+    let palette = app.palette;
+    let retry = Some((gettext(locale, "Check status"), Action::CheckJam));
+    let (title, detail, action) = if !app.local_ready {
+        (
+            gettext(locale, "Connect your account"),
+            gettext(locale, "Authorize Spotify access to start a Jam.").into_owned(),
+            Some((
+                gettext(locale, "Configure access"),
+                Action::ConfigureJamAccess,
+            )),
+        )
+    } else if app.jam.pending == Some(Operation::Start) {
+        (
+            gettext(locale, "Listen with friends"),
+            gettext(locale, "Starting your Jam…").into_owned(),
+            Some((gettext(locale, "Starting…"), Action::StartJam)),
+        )
+    } else {
+        match &app.jam.result {
+            None => (
+                gettext(locale, "Jam"),
+                gettext(locale, "Checking the Spotify session…").into_owned(),
+                None,
+            ),
+            Some(Ok(None)) => (
+                gettext(locale, "Listen with friends"),
+                gettext(locale, "Share the playback queue.").into_owned(),
+                Some((gettext(locale, "Start Jam"), Action::StartJam)),
+            ),
+            Some(Ok(Some(session))) => match session.owner {
+                Some(true) => {
+                    let detail = session.participants.map_or_else(
+                        || gettext(locale, "You are the host").into_owned(),
+                        |n| {
+                            ngettext(
+                                locale,
+                                "You are the host · {count} participant",
+                                "You are the host · {count} participants",
+                                n as u32,
+                            )
+                            .replace("{count}", &n.to_string())
+                        },
+                    );
+                    if session.invitation.is_some() {
+                        let copied = app
+                            .jam
+                            .copied
+                            .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(2));
+                        (
+                            gettext(locale, "Jam active"),
+                            detail,
+                            Some((
+                                if copied {
+                                    gettext(locale, "Copied")
+                                } else {
+                                    gettext(locale, "Copy invitation")
+                                },
+                                Action::CopyJam,
+                            )),
+                        )
+                    } else {
+                        (
+                            gettext(locale, "Jam active"),
+                            gettext(locale, "The invitation is not available yet.").into_owned(),
+                            retry,
+                        )
+                    }
+                }
+                Some(false) => (
+                    gettext(locale, "You are in a Jam"),
+                    gettext(locale, "The host shares the invitation.").into_owned(),
+                    None,
+                ),
+                None => (
+                    gettext(locale, "Jam active"),
+                    gettext(locale, "Spotify has not confirmed your role.").into_owned(),
+                    retry,
+                ),
+            },
+            Some(Err(failure)) => {
+                let message = match failure {
+                    Failure::Unconfirmed => {
+                        gettext(locale, "Spotify has not confirmed whether the Jam started.")
+                    }
+                    Failure::Device => gettext(locale, "Check that Soloist is the active device."),
+                    Failure::RateLimited(_) => {
+                        gettext(locale, "Spotify asked us to wait. Try again later.")
+                    }
+                    Failure::Access => gettext(locale, "Spotify could not verify playback access."),
+                    Failure::Forbidden => gettext(
+                        locale,
+                        "Spotify declined the request. Hosting a Jam requires Premium.",
+                    ),
+                    Failure::Unavailable => gettext(locale, "Could not check the Jam."),
+                };
+                (gettext(locale, "Jam"), message.into_owned(), retry)
+            }
+        }
+    };
+    let fill = palette
+        .overlay
+        .lerp_to_gamma(palette.accent, if palette.dark { 0.12 } else { 0.08 });
+    egui::Frame::new()
+        .fill(fill)
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_top(|ui| {
+                ui.add(Icon::Users.image(palette.accent, 20.0));
+                ui.vertical(|ui| {
+                    theme::text(ui, title.as_ref(), theme::bold(14.0), palette.text);
+                    ui.add(
+                        egui::Label::new(crate::bidi::layout(
+                            ui.painter(),
+                            &detail,
+                            theme::regular(12.0),
+                            palette.secondary,
+                            ui.available_width(),
+                            usize::MAX,
+                            None,
+                        ))
+                        .wrap(),
+                    );
+                    if let Some((label, action)) = action {
+                        let enabled = app.jam.pending.is_none() && !app.jam.cooling_down();
+                        // The light theme uses white button text. Darken the green
+                        // for this small invitation label, as in the design.
+                        let accent = if !palette.dark && palette.on_accent == egui::Color32::WHITE {
+                            palette.accent.lerp_to_gamma(egui::Color32::BLACK, 0.26)
+                        } else {
+                            palette.accent
+                        };
+                        let text = egui::RichText::new(label.as_ref())
+                            .font(theme::semibold(12.0))
+                            .color(palette.on_accent);
+                        let button = if matches!(action, Action::CopyJam) {
+                            egui::Button::image_and_text(
+                                (if app.jam.copied.is_some_and(|at| {
+                                    at.elapsed() < std::time::Duration::from_secs(2)
+                                }) {
+                                    Icon::Check
+                                } else {
+                                    Icon::Copy
+                                })
+                                .image(palette.on_accent, 13.0),
+                                text,
+                            )
+                        } else {
+                            egui::Button::new(text)
+                        };
+                        ui.scope(|ui| {
+                            ui.spacing_mut().button_padding = egui::vec2(13.0, 6.0);
+                            if ui
+                                .add_enabled(
+                                    enabled,
+                                    button
+                                        .fill(accent)
+                                        .stroke(egui::Stroke::NONE)
+                                        .corner_radius(14),
+                                )
+                                .clicked()
+                            {
+                                app.actions.push(action);
+                            }
+                        });
+                    }
+                });
+            });
+        });
+}
+
 pub fn popup(app: &mut App, ctx: &egui::Context) {
     if !app.show_devices {
         return;
@@ -612,6 +788,7 @@ pub fn popup(app: &mut App, ctx: &egui::Context) {
                                 {
                                     app.actions.push(Action::Transfer(id.clone()));
                                 }
+                                if is_soloist && active && app.jam_device().is_some() {jam_row(app,ui);}
                             });
                         }
                     },

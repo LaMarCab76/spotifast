@@ -1387,6 +1387,10 @@ pub enum Action {
     PauseLyricsFollow,
     RetryLyrics,
     ToggleDevicesPopup,
+    CheckJam,
+    StartJam,
+    CopyJam,
+    ConfigureJamAccess,
     /// Ask GitHub for the latest release and report the result to the user.
     CheckForUpdates,
     ShowUpdate,

@@ -37,7 +37,10 @@ use librespot_playback::{
     mixer::{self, Mixer, MixerConfig, NoOpVolume, VolumeGetter},
     player::{Player, PlayerEvent},
 };
-use librespot_protocol::connect::{Cluster, ClusterUpdate};
+use librespot_protocol::{
+    connect::{Cluster, ClusterUpdate},
+    player::PlayerState,
+};
 use sha1::{Digest, Sha1};
 
 use crate::api::models::ArtistRef;
@@ -174,6 +177,9 @@ pub const AUDIO_KEY_REFUSED: &str = "Spotify refused the audio key. Try again la
 pub struct LocalState {
     pub playback: Playback,
     pub track: Option<LocalTrack>,
+    /// The Connect track playing as a recommendation after a collection.
+    /// The audio player and Connect state can report a track in either order.
+    pub autoplay_track: Option<String>,
     pub position_ms: u32,
     /// When `position_ms` was observed; `None` while not advancing.
     pub position_at: Option<Instant>,
@@ -242,6 +248,14 @@ impl LocalState {
 
     pub fn is_active(&self) -> bool {
         self.track.is_some() && self.playback != Playback::Stopped
+    }
+
+    pub fn is_autoplaying(&self) -> bool {
+        self.is_active()
+            && self
+                .track
+                .as_ref()
+                .is_some_and(|track| self.autoplay_track.as_deref() == Some(track.uri.as_str()))
     }
 }
 
@@ -561,6 +575,14 @@ impl Engine {
             Err(error) => log::warn!("cluster updates unavailable: {error}"),
         }
 
+        let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        tokio::spawn(watch_autoplay(
+            spirc.watch_player_state(),
+            Arc::clone(&state),
+            Arc::clone(&notify),
+            Arc::clone(&closing),
+        ));
+
         {
             let mut current = state.lock().unwrap_or_else(|p| p.into_inner());
             current.connected = true;
@@ -569,7 +591,6 @@ impl Engine {
         }
 
         let shutting_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let interrupted: Arc<Mutex<Option<Interrupted>>> = Arc::default();
         let ended_flag = Arc::clone(&shutting_down);
         let ended_closing = Arc::clone(&closing);
@@ -579,6 +600,11 @@ impl Engine {
         tokio::spawn(async move {
             spirc_task.await;
             let shut_down = ended_flag.load(std::sync::atomic::Ordering::SeqCst);
+            if ended_closing.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                // The player and its state went on to another engine, which
+                // owns them now: this session's end is no news to them.
+                return;
+            }
             {
                 let mut current = ended_state.lock().unwrap_or_else(|p| p.into_inner());
                 // Kept before the state is marked stopped, so a reconnect
@@ -588,7 +614,7 @@ impl Engine {
                 session_ended(&mut current, shut_down);
                 ended_notify(EngineEvent::State(current.clone()));
             }
-            if !shut_down && !ended_closing.load(std::sync::atomic::Ordering::SeqCst) {
+            if !shut_down {
                 ended_notify(EngineEvent::SessionEnded);
             }
         });
@@ -997,12 +1023,9 @@ fn sink_builder(
     let eq = Arc::clone(&config.eq);
     let notify_device = Arc::clone(&notify);
     let report: ErrorHook = Arc::new(move |message: String| {
-        let snapshot = {
-            let mut current = state.lock().unwrap_or_else(|p| p.into_inner());
-            current.error = Some(message);
-            current.clone()
-        };
-        notify(EngineEvent::State(snapshot));
+        let mut current = state.lock().unwrap_or_else(|p| p.into_inner());
+        current.error = Some(message);
+        notify(EngineEvent::State(current.clone()));
     });
     let saved: DeviceHook = Arc::new(move |name, id| {
         notify_device(EngineEvent::AudioDevice {
@@ -1060,6 +1083,33 @@ impl Heard {
     }
 }
 
+/// Connect retains the collection URI when playback reaches recommendations.
+/// Its current track's provider identifies that transition.
+async fn watch_autoplay(
+    mut playback: tokio::sync::watch::Receiver<Option<PlayerState>>,
+    state: Arc<Mutex<LocalState>>,
+    notify: Notify,
+    closing: Arc<std::sync::atomic::AtomicBool>,
+) {
+    while playback.changed().await.is_ok() {
+        let autoplay = playback.borrow_and_update().as_ref().and_then(|playback| {
+            playback
+                .track
+                .as_ref()
+                .filter(|track| track.provider == "autoplay")
+                .map(|track| track.uri.clone())
+        });
+        let mut current = state.lock().unwrap_or_else(|p| p.into_inner());
+        // A replacement session may already be using the same player.
+        if closing.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        if set(&mut current.autoplay_track, autoplay) {
+            notify(EngineEvent::State(current.clone()));
+        }
+    }
+}
+
 async fn run_events(
     mut events: tokio::sync::mpsc::UnboundedReceiver<PlayerEvent>,
     state: Arc<Mutex<LocalState>>,
@@ -1081,16 +1131,11 @@ async fn run_events(
             continue;
         }
         audio.handle_player_event(&event);
-        let snapshot = {
-            let mut current = state.lock().unwrap_or_else(|p| p.into_inner());
-            if apply_event(&mut current, event) {
-                Some(current.clone())
-            } else {
-                None
-            }
-        };
-        if let Some(snapshot) = snapshot {
-            notify(EngineEvent::State(snapshot));
+        // Publish while holding the state lock, so the Connect watcher
+        // and audio events reach the app in the order they updated it.
+        let mut current = state.lock().unwrap_or_else(|p| p.into_inner());
+        if apply_event(&mut current, event) {
+            notify(EngineEvent::State(current.clone()));
         }
     }
 }
@@ -2031,6 +2076,26 @@ mod tests {
         let id = config.device_id();
         assert_eq!(id.len(), 40);
         assert_eq!(id, config.device_id());
+    }
+
+    #[tokio::test]
+    async fn an_old_connect_session_cannot_clear_the_replacement_players_autoplay_track() {
+        let song = "spotify:track:recommendation";
+        let state = Arc::new(Mutex::new(LocalState {
+            autoplay_track: Some(song.into()),
+            ..LocalState::default()
+        }));
+        let (sender, playback) = tokio::sync::watch::channel(None);
+        sender.send(Some(PlayerState::default())).unwrap();
+        drop(sender);
+        watch_autoplay(
+            playback,
+            Arc::clone(&state),
+            Arc::new(|_| panic!("the closed session published a playback update")),
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        )
+        .await;
+        assert_eq!(state.lock().unwrap().autoplay_track.as_deref(), Some(song));
     }
 
     /// A track that was playing or paused is remembered with its position;

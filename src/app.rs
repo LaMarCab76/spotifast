@@ -163,11 +163,6 @@ struct RemoteOrigin {
     queued_step: Option<(String, String)>,
 }
 
-fn queue_step<'a>(queue: &'a Queue, from: &str) -> Option<&'a str> {
-    (queue.currently_playing.as_ref()?.uri() == from).then_some(())?;
-    Some(queue.queue.first()?.uri())
-}
-
 fn follows_in_view(tracks: &[String], previous: &str, uri: &str) -> bool {
     tracks
         .windows(2)
@@ -2251,10 +2246,17 @@ impl App {
             return;
         };
         let from = remote.state.item.as_ref().map(PlayableItem::uri);
-        if let Some(queue) = self.queue.get() {
-            origin.queued_step = from.and_then(|from| {
-                queue_step(queue, from).map(|to| (from.to_owned(), to.to_owned()))
-            });
+        if let Some(from) = from
+            && let Some(queue) = self.queue.get()
+            && queue
+                .currently_playing
+                .as_ref()
+                .is_some_and(|item| item.uri() == from)
+        {
+            origin.queued_step = queue
+                .queue
+                .first()
+                .map(|next| (from.to_owned(), next.uri().to_owned()));
         } else if origin
             .queued_step
             .as_ref()
@@ -2364,20 +2366,25 @@ impl App {
                     || establishes_start)
             {
                 assumed.confirmed = true;
-                if assumed.target == Target::Local && track_uri == assumed.track.as_deref() {
-                    assumed.waiting_local_sequence = None;
-                }
             }
-            if assumed.remote_start == RemoteStart::Unknown && assumed.uri.is_empty() {
-                // Starting the same song alone and a lost response are indistinguishable
-                // from the previous playback until Spotify reports a real collection.
-                assumed.confirmed = true;
-                self.remote_context = None;
-            }
-            if assumed.remote_start == RemoteStart::Accepted
+            // A confirmed standalone start removes the saved collection too,
+            // even if playing the same song produced no track-change event.
+            // An ambiguous standalone start keeps the link hidden until Spotify
+            // supplies a collection again.
+            if (assumed.remote_start == RemoteStart::Accepted
+                || (assumed.remote_start == RemoteStart::Unknown && assumed.uri.is_empty()))
                 && let Some(device) = device
             {
                 assumed.confirmed = true;
+                let origin_uri = (!assumed.uri.is_empty()).then_some(assumed.uri.as_str());
+                if track_uri.is_some()
+                    && track_uri == self.resume_track.as_deref()
+                    && self.resume_device.as_deref() == Some(device)
+                    && self.resume_context.as_deref() != origin_uri
+                {
+                    self.resume_context = origin_uri.map(str::to_owned);
+                    self.session_dirty = true;
+                }
                 // Save the observed origin so a later, rejected start can
                 // fall back to this playback even if Spotify omitted it.
                 if assumed.uri.is_empty() {
@@ -4211,17 +4218,22 @@ impl App {
                 .as_ref()
                 .is_some_and(|origin| origin.target == Target::Local)
         {
-            self.assumed_context = None;
-            self.intent_track = None;
-            self.optimistic_playing = None;
-            self.queue_start_pending = None;
-            self.local_list = None;
-            self.clear_play_pending();
+            self.clear_local_start();
             self.toast_error(message);
         }
     }
 
-    fn handle_local(&mut self, state: LocalState) {
+    fn clear_local_start(&mut self) {
+        self.assumed_context = None;
+        self.intent_track = None;
+        self.optimistic_playing = None;
+        self.queue_start_pending = None;
+        self.local_list = None;
+        self.clear_play_pending();
+    }
+
+    fn handle_local(&mut self, mut state: LocalState) {
+        let failed_load = state.failed_load_uri.take();
         if self
             .local_transfer_sequence
             .is_some_and(|sequence| sequence != state.track_sequence)
@@ -4235,20 +4247,31 @@ impl App {
         }
         let track_changed =
             state.track != self.local.track || state.track_sequence != self.local.track_sequence;
+        let active_uri = state.track.as_ref().map(|track| track.uri.as_str());
+        let changed_song = active_uri != self.local.track.as_ref().map(|track| track.uri.as_str());
+        if let Some(failed) = failed_load.as_deref()
+            && state.is_active()
+            && active_uri != Some(failed)
+            && self.assumed_context.as_ref().is_some_and(|origin| {
+                origin.waiting_local_sequence.is_some() && origin.track.as_deref() == Some(failed)
+            })
+        {
+            self.clear_local_start();
+        }
         let mut waiting_for_load = false;
         if let Some(origin) = &mut self.assumed_context
             && let Some(sequence) = origin.waiting_local_sequence
         {
             // Stopped can be the last event for the old load. TrackChanged
             // advances the sequence, even for another copy of the same song.
-            let requested_track = state
-                .track
-                .as_ref()
-                .is_some_and(|track| origin.track.as_deref() == Some(track.uri.as_str()));
+            let requested_track = active_uri.is_some() && active_uri == origin.track.as_deref();
             let started = (!state.is_autoplaying() || requested_track)
                 && (state.track_sequence != sequence
-                    || (state.is_active() && track_changed && requested_track));
-            if started || !state.connected || state.error.is_some() {
+                    || (state.is_active() && changed_song && requested_track));
+            let reached_autoplay = state.is_autoplaying() && origin.confirmed && changed_song;
+            let output_error =
+                failed_load.is_none() && state.error.is_some() && self.local.error != state.error;
+            if started || reached_autoplay || !state.connected || output_error {
                 origin.waiting_local_sequence = None;
             } else {
                 waiting_for_load = true;
@@ -15686,11 +15709,21 @@ impl App {
             && !device
                 .zip(self.resume_device.as_deref())
                 .is_some_and(|(a, b)| a != b);
+        if now.local
+            && same_song
+            && self
+                .assumed_context
+                .as_ref()
+                .is_some_and(|origin| origin.waiting_local_sequence.is_some())
+        {
+            // A new load of the same URI can belong to a different collection.
+            // Only the engine can identify the new occurrence.
+            self.resume_position_ms = now.position_ms;
+            return;
+        }
         let assumed = self.assumed_context.as_ref().filter(|origin| {
             if now.local {
-                origin.target == Target::Local
-                    && (origin.waiting_local_sequence.is_none()
-                        || origin.track.as_deref() == Some(now.uri.as_str()))
+                origin.target == Target::Local && origin.waiting_local_sequence.is_none()
             } else {
                 matches!(&origin.target, Target::Remote(Some(id)) if Some(id.as_str()) == device)
                     && origin.confirmed
@@ -17316,7 +17349,8 @@ mod tests {
     #[test]
     fn playing_one_filtered_song_preserves_its_origin_until_a_new_play() {
         let ctx = egui::Context::default();
-        let mut app = headless_app();
+        let mut app = test_app("filtered-single-resume");
+        app.local_ready = true;
         app.local_device_id = Some("local".into());
         let song = "spotify:track:only";
         let origin = "spotify:album:filtered";
@@ -17357,6 +17391,16 @@ mod tests {
             &ctx,
         );
         assert_eq!(app.playing_context_uri(), None);
+        app.save_session();
+        assert_eq!(
+            app.resume_context.as_deref(),
+            Some(origin),
+            "the engine has not started the standalone occurrence yet"
+        );
+        app.handle_local(LocalState {
+            track_sequence: app.local.track_sequence + 1,
+            ..app.local.clone()
+        });
         app.save_session();
         assert_eq!(app.resume_context, None);
     }
@@ -17666,16 +17710,141 @@ mod tests {
     }
 
     #[test]
+    fn confirmed_standalone_replay_clears_the_saved_collection_on_its_receiver() {
+        let song = "spotify:track:t";
+        let p = "spotify:playlist:first";
+        let mut app = test_app("standalone-replay-then-refusal");
+        app.selected_device = Some("speaker".into());
+        report_playback_origin(
+            &mut app,
+            Some(playback_origin_state("speaker", song, Some(p), true)),
+        );
+        app.save_session();
+        assert_eq!(app.resume_context.as_deref(), Some(p));
+        app.play_request(PlayRequest::tracks(vec![song.into()]), false);
+        app.handle_api(ApiResponse::Remote {
+            action: RemoteAction::Start {
+                request: app.play_origin_serial,
+            },
+            result: Ok(()),
+        });
+        report_playback_origin(
+            &mut app,
+            Some(playback_origin_state("speaker", song, None, true)),
+        );
+        app.play_request(PlayRequest::context("spotify:playlist:rejected"), false);
+        app.handle_api(ApiResponse::Remote {
+            action: RemoteAction::Start {
+                request: app.play_origin_serial,
+            },
+            result: Err(crate::api::ApiError::Status {
+                status: 403,
+                message: "refused".into(),
+            }),
+        });
+        app.save_session();
+        app.flush_files();
+        let saved = SessionState::load(&app.dirs.session_file());
+        assert_eq!(saved.last_track.as_deref(), Some(song));
+        assert_eq!(saved.last_playback_device.as_deref(), Some("speaker"));
+        assert_eq!(saved.last_context, None);
+    }
+
+    #[test]
+    fn a_local_replay_persists_its_new_origin_only_after_the_new_occurrence() {
+        let mut app = test_app("local-confirmed-occurrence");
+        app.local_ready = true;
+        app.local.connected = true;
+        app.local_device_id = Some("local".into());
+        let song = "spotify:track:t";
+        let p = "spotify:playlist:p";
+        let q = "spotify:album:q";
+        let start = |app: &mut App, collection: &str| {
+            app.play_request_from(
+                PlayRequest::tracks(vec![song.into()]),
+                false,
+                Some(collection.into()),
+            )
+        };
+        start(&mut app, p);
+        app.handle_local(LocalState {
+            connected: true,
+            playback: Playback::Playing,
+            track_sequence: 1,
+            track: Some(crate::player::LocalTrack {
+                uri: song.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        start(&mut app, q);
+        assert_eq!(app.playing_context_uri().as_deref(), Some(q));
+        for (sequence, expected) in [(1, p), (2, q)] {
+            app.handle_local(LocalState {
+                track_sequence: sequence,
+                ..app.local.clone()
+            });
+            app.save_session();
+            app.flush_files();
+            assert_eq!(
+                SessionState::load(&app.dirs.session_file())
+                    .last_context
+                    .as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_failed_load_of_the_requested_local_track_retires_its_origin() {
+        let a = "spotify:track:playing";
+        let b = "spotify:track:requested";
+        let q = "spotify:album:requested";
+        for message in [
+            "This item isn't available",
+            crate::player::AUDIO_KEY_REFUSED,
+        ] {
+            let mut app = headless_app();
+            app.handle_local(LocalState {
+                connected: true,
+                playback: Playback::Playing,
+                track_sequence: 1,
+                track: Some(crate::player::LocalTrack {
+                    uri: a.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            app.play_request_from(PlayRequest::tracks(vec![b.into()]), false, Some(q.into()));
+            for failed in [a, b] {
+                app.handle_local(LocalState {
+                    failed_load_uri: Some(failed.into()),
+                    error: Some(message.into()),
+                    ..app.local.clone()
+                });
+                assert_eq!(
+                    app.playing_context_uri().as_deref(),
+                    (failed == a).then_some(q)
+                );
+                assert_eq!(app.now_playing_live().unwrap().uri, a);
+            }
+        }
+    }
+
+    #[test]
     fn a_rejected_replacement_restores_the_receiver_queue_advance() {
-        for (refreshed_head, keep_origin) in [
+        let a = "spotify:track:a";
+        let b = "spotify:track:queued";
+        let c = "spotify:track:different";
+        for (queue_update, keep_origin) in [
             (None, true),
-            (Some("spotify:track:queued"), true),
-            (Some("spotify:track:different"), false),
+            (Some((a, vec![b])), true),
+            (Some((a, vec![c])), false),
+            (Some((a, vec![])), false),
+            (Some((b, vec![c])), true),
         ] {
             let mut app = headless_app();
             app.selected_device = Some("speaker".into());
-            let a = "spotify:track:a";
-            let b = "spotify:track:queued";
             let origin = "spotify:playlist:first";
             app.play_request_from(
                 PlayRequest::tracks(vec![a.into(), "spotify:track:c".into()]),
@@ -17699,8 +17868,8 @@ mod tests {
                 PlayRequest::context("spotify:album:second-replacement"),
                 false,
             );
-            if let Some(head) = refreshed_head {
-                let Loadable::Loaded(queue) = loaded_queue(a, &[head]) else {
+            if let Some((current, next)) = queue_update {
+                let Loadable::Loaded(queue) = loaded_queue(current, &next) else {
                     unreachable!()
                 };
                 app.handle_api(ApiResponse::Queue {

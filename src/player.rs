@@ -193,6 +193,8 @@ pub struct LocalState {
     pub username: String,
     pub active_client: String,
     pub error: Option<String>,
+    /// Present only on the snapshot reporting a failed track load.
+    pub failed_load_uri: Option<String>,
     pub seek_sequence: u64,
     /// The engine is fetching a track right now, even when the previous
     /// track's `playback` still reads `Playing` so its controls stay visible
@@ -1134,10 +1136,22 @@ async fn run_events(
         // Publish while holding the state lock, so the Connect watcher
         // and audio events reach the app in the order they updated it.
         let mut current = state.lock().unwrap_or_else(|p| p.into_inner());
-        if apply_event(&mut current, event) {
-            notify(EngineEvent::State(current.clone()));
+        if let Some(snapshot) = event_snapshot(&mut current, event) {
+            notify(EngineEvent::State(snapshot));
         }
     }
+}
+
+fn event_snapshot(state: &mut LocalState, event: PlayerEvent) -> Option<LocalState> {
+    let failed_load_uri = match &event {
+        PlayerEvent::Unavailable { track_id, .. }
+        | PlayerEvent::AudioKeyUnavailable { track_id, .. } => Some(track_id.to_uri()),
+        _ => None,
+    };
+    (apply_event(state, event) || failed_load_uri.is_some()).then(|| LocalState {
+        failed_load_uri,
+        ..state.clone()
+    })
 }
 
 fn set<T: PartialEq>(target: &mut T, value: T) -> bool {
@@ -1982,7 +1996,12 @@ mod tests {
                     track_id: uri(),
                 }
             };
-            apply_event(&mut state, failed);
+            let snapshot = event_snapshot(&mut state, failed).expect("a load failure is published");
+            assert_eq!(snapshot.failed_load_uri, Some(uri().to_uri()));
+            assert!(
+                state.failed_load_uri.is_none(),
+                "later snapshots must not repeat the failure"
+            );
             assert!(!state.loading, "failure {failure} stops the spinner");
             assert!(state.error.is_some(), "failure {failure} reports why");
         }

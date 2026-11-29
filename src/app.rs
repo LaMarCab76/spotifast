@@ -109,7 +109,24 @@ const CONTAINS_BATCH: usize = 40;
 
 pub struct RemoteSnapshot {
     pub state: PlaybackState,
+    /// Receiver identified when accepting this poll, including an ID supplied by the device list.
+    pub origin_device_id: Option<String>,
     pub received_at: Instant,
+}
+
+impl RemoteSnapshot {
+    fn origin_device(&self) -> Option<&str> {
+        playback_device(&self.state).or(self.origin_device_id.as_deref())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RemoteStart {
+    Idle,
+    InFlight,
+    /// The preview expired against a contradictory poll, but the write is still in flight.
+    AwaitingReply,
+    Accepted,
 }
 
 /// Keep the chosen volume until a poll sent after its write completes can
@@ -144,8 +161,7 @@ struct AssumedContext {
     after_poll: u64,
     at: Instant,
     confirmed: bool,
-    /// Spotify accepted the start on the requested remote device.
-    remote_accepted: bool,
+    remote_start: RemoteStart,
     /// Expected song at the click, then the last song attributed to this origin.
     track: Option<String>,
     /// Order sent for a remote view, or its single-song transport on either player.
@@ -155,6 +171,22 @@ struct AssumedContext {
 }
 
 impl AssumedContext {
+    fn previous_view_track(&self) -> Option<&str> {
+        let current = self.track.as_deref()?;
+        let mut occurrences = self
+            .view_tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, song)| song.as_str() == current);
+        let (index, _) = occurrences.next()?;
+        if occurrences.next().is_some() {
+            return None;
+        }
+        self.view_tracks
+            .get(index.checked_sub(1)?)
+            .map(String::as_str)
+    }
+
     fn remote_track_continues(
         &self,
         uri: &str,
@@ -2117,11 +2149,13 @@ impl App {
     pub fn playing_context_uri(&self) -> Option<String> {
         let remote = self.remote_fresh();
         let autoplay = self.local.is_autoplaying();
-        if let Some(assumed) = &self.assumed_context {
+        if let Some(assumed) = &self.assumed_context
+            && assumed.remote_start != RemoteStart::AwaitingReply
+        {
             let active = match &assumed.target {
                 Target::Local => self.local.is_active(),
                 Target::Remote(target) => remote.is_some_and(|snapshot| {
-                    self.playback_device_id(&snapshot.state) == target.as_deref()
+                    snapshot.origin_device() == target.as_deref()
                         && target.is_some()
                         && snapshot
                             .state
@@ -2142,7 +2176,7 @@ impl App {
         }
         let remote = remote?;
         let item = remote.state.item.as_ref()?;
-        let device = self.playback_device_id(&remote.state);
+        let device = remote.origin_device();
         if self.local.is_active()
             && (self
                 .local
@@ -2156,7 +2190,7 @@ impl App {
             return None;
         }
         if self.local_device_id.is_some()
-            && playback_device(&remote.state) == self.local_device_id.as_deref()
+            && device == self.local_device_id.as_deref()
             && !self.local.is_active()
         {
             // The poll may predate the engine stopping on this computer.
@@ -2182,7 +2216,7 @@ impl App {
             after_poll: self.remote_poll_seq,
             at: Instant::now(),
             confirmed: false,
-            remote_accepted: false,
+            remote_start: RemoteStart::Idle,
             track: None,
             view_tracks: Vec::new(),
             waiting_local_sequence: None,
@@ -2241,7 +2275,10 @@ impl App {
             assumed.track = Some(uri.to_owned());
         }
         let contradicts = reported.is_some_and(|uri| {
-            uri != assumed.uri && !matches!(assumed.view_tracks.as_slice(), [song] if song == uri && uri.starts_with("spotify:track:"))
+            let transport = Some(uri) == track_uri
+                && (assumed.uri.is_empty()
+                    || matches!(assumed.view_tracks.as_slice(), [song] if song == uri));
+            uri != assumed.uri && !transport
         });
         if same_playback && !contradicts {
             if reported == Some(assumed.uri.as_str()) {
@@ -2250,7 +2287,7 @@ impl App {
                     assumed.waiting_local_sequence = None;
                 }
             }
-            if assumed.remote_accepted
+            if assumed.remote_start == RemoteStart::Accepted
                 && let Some(device) = device
             {
                 assumed.confirmed = true;
@@ -2266,7 +2303,14 @@ impl App {
         let ended_elsewhere = matches!(assumed.target, Target::Remote(_))
             && (track.is_none() || changed_device || (device.is_some() && !same_playback));
         if ended_elsewhere || (same_playback && contradicts) {
-            self.assumed_context = None;
+            if matches!(
+                assumed.remote_start,
+                RemoteStart::InFlight | RemoteStart::AwaitingReply
+            ) {
+                assumed.remote_start = RemoteStart::AwaitingReply;
+            } else {
+                self.assumed_context = None;
+            }
         }
     }
 
@@ -4072,13 +4116,13 @@ impl App {
         {
             // Stopped can be the last event for the old load. TrackChanged
             // advances the sequence, even for another copy of the same song.
-            let started = state.track_sequence != sequence
-                || (state.is_active()
-                    && track_changed
-                    && state
-                        .track
-                        .as_ref()
-                        .is_some_and(|track| origin.track.as_deref() == Some(track.uri.as_str())));
+            let requested_track = state
+                .track
+                .as_ref()
+                .is_some_and(|track| origin.track.as_deref() == Some(track.uri.as_str()));
+            let started = (!state.is_autoplaying() || requested_track)
+                && (state.track_sequence != sequence
+                    || (state.is_active() && track_changed && requested_track));
             if started || !state.connected || state.error.is_some() {
                 origin.waiting_local_sequence = None;
             } else {
@@ -4174,10 +4218,10 @@ impl App {
             && !self.local.is_autoplaying()
             && !waiting_for_load
             && self.queued_play.is_none()
-            && self.assumed_context.as_ref().is_some_and(|context| {
-                context.target == Target::Local
-                    && (context.confirmed || context.at.elapsed() >= ASSUMED_CONTEXT_HOLD)
-            })
+            && self
+                .assumed_context
+                .as_ref()
+                .is_some_and(|context| context.target == Target::Local)
         {
             self.assumed_context = None;
         }
@@ -8634,17 +8678,25 @@ impl App {
                             .as_ref()
                             .and_then(|s| self.playback_device_id(s))
                             .map(str::to_owned);
-                        if let Some(origin) = &reported {
-                            self.remote_context =
-                                device.as_ref().map(|id| (id.clone(), origin.clone()));
-                        } else if !self.remote_context.as_ref().is_some_and(|(id, _)| {
-                            Some(id) == device.as_ref()
-                                && state
-                                    .as_ref()
-                                    .and_then(|s| s.item.as_ref())
-                                    .is_some_and(|item| previous_uri.as_deref() == Some(item.uri()))
-                        }) {
-                            self.remote_context = None;
+                        let item_uri = state
+                            .as_ref()
+                            .and_then(|s| s.item.as_ref())
+                            .map(PlayableItem::uri);
+                        let same_item_and_device = item_uri.is_some()
+                            && item_uri == previous_uri.as_deref()
+                            && self
+                                .remote_context
+                                .as_ref()
+                                .is_some_and(|(id, _)| Some(id) == device.as_ref());
+                        // The song itself is a transport context for one-song views.
+                        // It cannot displace a known collection for this same playback.
+                        if !same_item_and_device
+                            || reported.as_deref().is_some_and(|uri| Some(uri) != item_uri)
+                        {
+                            self.remote_context = device
+                                .as_ref()
+                                .zip(reported.as_ref())
+                                .map(|(id, uri)| (id.clone(), uri.clone()));
                         }
                         self.reconcile_playing_context(
                             seq,
@@ -8653,6 +8705,7 @@ impl App {
                             device.as_deref(),
                         );
                         self.remote = state.map(|state| RemoteSnapshot {
+                            origin_device_id: device,
                             state,
                             received_at: Instant::now(),
                         });
@@ -10126,7 +10179,11 @@ impl App {
                     if result.is_ok()
                         && let Some(origin) = &mut self.assumed_context
                     {
-                        origin.remote_accepted = true;
+                        origin.remote_start = RemoteStart::Accepted;
+                        origin.after_poll = self.remote_poll_seq;
+                        if !origin.confirmed {
+                            origin.at = Instant::now();
+                        }
                     }
                     if let Err(error) = &result
                         && !matches!(
@@ -10139,6 +10196,11 @@ impl App {
                     {
                         self.assumed_context = None;
                         self.queue_start_pending = None;
+                    } else if result.is_err()
+                        && let Some(origin) = &mut self.assumed_context
+                    {
+                        // The write might have landed. Let later polling settle its origin.
+                        origin.remote_start = RemoteStart::Idle;
                     }
                 }
                 if let RemoteAction::Volume { request } = action {
@@ -11064,6 +11126,9 @@ impl App {
             }
             Target::Remote(Some(device_id)) => {
                 self.queued_play = None;
+                if let Some(origin) = &mut self.assumed_context {
+                    origin.remote_start = RemoteStart::InFlight;
+                }
                 if shuffle {
                     self.backend.api(ApiRequest::ShufflePlay {
                         request: self.play_origin_serial,
@@ -13164,7 +13229,20 @@ impl App {
                 self.queue_start_pending = Some(self.target());
                 match self.target() {
                     Target::Local => self.backend.player(PlayerCommand::Previous),
-                    Target::Remote(device_id) => self.remote(RemoteAction::Previous, device_id),
+                    Target::Remote(device_id) => {
+                        if !self.shuffle_wanted
+                            && let Some(origin) = &self.assumed_context
+                            && matches!(&origin.target, Target::Remote(id) if id == &device_id)
+                            && self.now_playing_live().is_some_and(|now| {
+                                now.position_ms <= RESTART_BEFORE_PREVIOUS
+                                    && origin.track.as_deref() == Some(now.uri.as_str())
+                            })
+                            && let Some(song) = origin.previous_view_track()
+                        {
+                            self.expect_track(song.to_owned(), 0);
+                        }
+                        self.remote(RemoteAction::Previous, device_id);
+                    }
                 }
             }
             Action::Seek(position_ms) => self.seek(position_ms),
@@ -16831,6 +16909,7 @@ mod tests {
         let mut app = headless_app();
         app.assume_playing_context("spotify:playlist:sidebar".into(), app.target());
         app.remote = Some(RemoteSnapshot {
+            origin_device_id: None,
             state: PlaybackState {
                 context: Some(crate::api::models::Context {
                     uri: "spotify:playlist:sidebar".into(),
@@ -17253,6 +17332,12 @@ mod tests {
                     retained.then_some(origin)
                 );
             }
+            app.devices_confirmed_at = Some(Instant::now() - DEVICES_FRESH);
+            assert_eq!(
+                app.playing_context_uri().as_deref(),
+                retained.then_some(origin),
+                "the receiver that identified this snapshot does not change as it ages"
+            );
             report_playback_origin(
                 &mut app,
                 Some(playback_origin_state("phone", song, None, false)),
@@ -17313,12 +17398,126 @@ mod tests {
         );
         assert_eq!(app.playing_context_uri().as_deref(), Some(origin));
         let superseding = start(&mut app, false, "spotify:album:rejected");
+        report_playback_origin(
+            &mut app,
+            Some(playback_origin_state("phone", song, Some(song), false)),
+        );
         app.handle_api(rejected(superseding));
         assert_eq!(
             app.playing_context_uri().as_deref(),
             Some(origin),
             "a rejected start restores the last confirmed filtered view"
         );
+    }
+
+    #[test]
+    fn a_slow_remote_start_survives_the_preview_and_a_poll_sent_before_acceptance() {
+        let mut app = headless_app();
+        app.selected_device = Some("speaker".into());
+        let origin = "spotify:playlist:slow";
+        let song = "spotify:track:requested";
+        let old = || playback_origin_state("speaker", "spotify:track:old", None, false);
+        app.play_request_from(
+            PlayRequest::tracks(vec![song.into()]),
+            false,
+            Some(origin.into()),
+        );
+        let serial = app.play_origin_serial;
+        age_playback_origin(&mut app);
+        report_playback_origin(&mut app, Some(old()));
+        assert_eq!(app.playing_context_uri(), None);
+        app.remote_poll_seq += 1;
+        app.handle_api(ApiResponse::Remote {
+            action: RemoteAction::Start { request: serial },
+            result: Ok(()),
+        });
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: app.remote_poll_seq,
+            result: Ok(Some(old())),
+        });
+        report_playback_origin(
+            &mut app,
+            Some(playback_origin_state("speaker", song, None, true)),
+        );
+        assert_eq!(app.playing_context_uri().as_deref(), Some(origin));
+    }
+
+    #[test]
+    fn the_previous_song_in_a_remote_view_keeps_the_origin_only_after_previous() {
+        let a = "spotify:track:a";
+        let b = "spotify:track:b";
+        let origin = "spotify:album:view";
+        for previous in [true, false] {
+            let mut app = headless_app();
+            app.selected_device = Some("speaker".into());
+            app.play_request_from(
+                PlayRequest::tracks(vec![a.into(), b.into()]).starting_at_index(1),
+                false,
+                Some(origin.into()),
+            );
+            app.handle_api(ApiResponse::Remote {
+                action: RemoteAction::Start {
+                    request: app.play_origin_serial,
+                },
+                result: Ok(()),
+            });
+            report_playback_origin(
+                &mut app,
+                Some(playback_origin_state("speaker", b, None, false)),
+            );
+            if previous {
+                app.apply(Action::Previous, &egui::Context::default());
+            }
+            report_playback_origin(
+                &mut app,
+                Some(playback_origin_state("speaker", a, None, true)),
+            );
+            assert_eq!(
+                app.playing_context_uri().as_deref(),
+                previous.then_some(origin)
+            );
+        }
+    }
+
+    #[test]
+    fn an_autoplay_recommendation_within_the_display_hold_ends_the_view() {
+        let mut app = headless_app();
+        let song = "spotify:track:last";
+        let next = "spotify:track:autoplay";
+        let origin = "spotify:album:view";
+        app.local.connected = true;
+        app.play_request_from(
+            PlayRequest::tracks(vec![song.into()]),
+            false,
+            Some(origin.into()),
+        );
+        let playing = |uri: &str, sequence| LocalState {
+            connected: true,
+            playback: Playback::Playing,
+            track_sequence: sequence,
+            track: Some(crate::player::LocalTrack {
+                uri: uri.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let old = "spotify:track:old-recommendation";
+        app.handle_local(LocalState {
+            autoplay_track: Some(old.into()),
+            ..playing(old, 1)
+        });
+        assert_eq!(
+            app.playing_context_uri().as_deref(),
+            Some(origin),
+            "an old recommendation cannot settle a manual start"
+        );
+        app.handle_local(playing(song, 2));
+        assert_eq!(app.playing_context_uri().as_deref(), Some(origin));
+        app.handle_local(LocalState {
+            autoplay_track: Some(next.into()),
+            ..playing(next, 3)
+        });
+        assert_eq!(app.playing_context_uri(), None);
     }
 
     #[test]
@@ -17566,6 +17765,7 @@ mod tests {
         app.local_ready = true;
         app.local_device_id = Some("this-computer".into());
         app.remote = Some(RemoteSnapshot {
+            origin_device_id: None,
             state: PlaybackState {
                 device: Some(Device {
                     id: Some("this-computer".into()),
@@ -22488,6 +22688,7 @@ mod tests {
         app.local_ready = false;
         app.selected_device = Some("speaker".into());
         app.remote = Some(RemoteSnapshot {
+            origin_device_id: None,
             state: PlaybackState {
                 device: Some(crate::api::models::Device {
                     id: Some("speaker".into()),
@@ -24816,6 +25017,7 @@ mod tests {
             app.soloist_device_id = Some("soloist".into());
             app.selected_device = Some(id.into());
             app.remote = Some(RemoteSnapshot {
+                origin_device_id: None,
                 state: PlaybackState {
                     device: Some(Device {
                         id: Some(id.into()),
@@ -29218,6 +29420,7 @@ mod tests {
                 };
                 app.selected_device = Some("phone".into());
                 app.remote = Some(RemoteSnapshot {
+                    origin_device_id: None,
                     state: PlaybackState {
                         is_playing: playing,
                         progress_ms: Some(65_000),
@@ -29329,6 +29532,7 @@ mod tests {
         app.local.track = None;
         app.local.playback = Playback::Stopped;
         app.remote = Some(RemoteSnapshot {
+            origin_device_id: None,
             state: PlaybackState {
                 is_playing: true,
                 item: Some(PlayableItem::Track(Track {
@@ -29518,6 +29722,7 @@ mod tests {
         assert_eq!(app.remote_poll_interval(), (REMOTE_POLL_UNSEEN, false));
         app.selected_device = Some("phone".into());
         app.remote = Some(RemoteSnapshot {
+            origin_device_id: None,
             state: PlaybackState {
                 is_playing: true,
                 item: Some(queued_song("spotify:track:a")),
@@ -29593,6 +29798,7 @@ mod tests {
         };
         app.selected_device = Some("phone".into());
         let song = |progress_ms, received_at| RemoteSnapshot {
+            origin_device_id: None,
             state: PlaybackState {
                 is_playing: true,
                 progress_ms: Some(progress_ms),
@@ -29665,6 +29871,7 @@ mod tests {
         };
         app.local = playing.clone();
         app.remote = Some(RemoteSnapshot {
+            origin_device_id: None,
             state: PlaybackState {
                 is_playing: true,
                 item: Some(queued_song("spotify:track:a")),
@@ -36042,6 +36249,7 @@ mod tests {
     fn restricted_remote_controls_require_a_ready_playback_session() {
         let mut app = headless_app();
         app.remote = Some(RemoteSnapshot {
+            origin_device_id: None,
             state: PlaybackState {
                 item: Some(queued_song("spotify:track:song")),
                 device: Some(Device {

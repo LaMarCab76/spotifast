@@ -755,6 +755,7 @@ pub fn populate(app: &mut App) {
         cast: false,
     }];
     app.remote = Some(RemoteSnapshot {
+        origin_device_id: None,
         state: PlaybackState {
             device: Some(app.devices[1].clone()),
             repeat_state: "off".into(),

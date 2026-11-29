@@ -781,7 +781,10 @@ pub enum Command {
         request: u64,
         config: ProxyConfig,
     },
-    Player(PlayerCommand),
+    Player {
+        command: PlayerCommand,
+        request: Option<u64>,
+    },
     Api(ApiRequest),
     ApiFinished {
         generation: u64,
@@ -1075,6 +1078,10 @@ pub enum Event {
         color: [u8; 3],
         /// The cover's colours, the accent first, for the visualizer.
         palette: Vec<[u8; 3]>,
+    },
+    LocalStartRejected {
+        request: u64,
+        message: String,
     },
     Error(String),
     /// GitHub answered an update check, or the request failed.
@@ -1651,13 +1658,21 @@ impl Backend {
     }
 
     pub fn player(&self, command: PlayerCommand) {
+        self.player_command(command, None);
+    }
+
+    pub fn start_local(&self, load: crate::player::LoadSpec, request: u64) {
+        self.player_command(PlayerCommand::Load(load), Some(request));
+    }
+
+    fn player_command(&self, command: PlayerCommand, request: Option<u64>) {
         #[cfg(test)]
         self.player_commands.lock().unwrap().push(command.clone());
         #[cfg(test)]
         if let PlayerCommand::AddToQueue(uri) = &command {
             self.queued_tracks.lock().unwrap().push(uri.clone());
         }
-        self.send(Command::Player(command));
+        self.send(Command::Player { command, request });
     }
 
     /// Whether the system says the internet can be reached. Without it the
@@ -2466,7 +2481,11 @@ impl Worker {
                     self.resume_engine();
                 }
                 Command::ApplyProxy { request, config } => self.change_proxy(request, config, None),
-                Command::Player(command) => {
+                Command::Player { command, request } => {
+                    let failure = |message| match request {
+                        Some(request) => Event::LocalStartRejected { request, message },
+                        None => Event::Error(message),
+                    };
                     if matches!(&command, PlayerCommand::Load(_)) {
                         self.resume = None;
                     }
@@ -2479,7 +2498,7 @@ impl Worker {
                                 && engine.keep_player().toggle() => {}
                         Some(engine) => {
                             if let Err(error) = engine.command(command) {
-                                self.emit(Event::Error(format!("Playback error: {error}")));
+                                self.emit(failure(format!("Playback error: {error}")));
                             }
                         }
                         // While the session reconnects, the song it left
@@ -2491,7 +2510,7 @@ impl Worker {
                                 // Something else chosen: the old song stops.
                                 self.stop_kept_player();
                             }
-                            self.emit(Event::Error(
+                            self.emit(failure(
                                 "Local playback isn't set up on this computer yet".into(),
                             ))
                         }
@@ -10375,7 +10394,7 @@ mod tests {
 
     #[test]
     fn test_user_stop_clears_waiting_resume() {
-        let (runtime, mut worker, _events) = super::authorization_tests::worker("user-load-clears");
+        let (runtime, mut worker, events) = super::authorization_tests::worker("user-load-clears");
         let _entered = runtime.enter();
         super::authorization_tests::verify(&mut worker, ApiSource::Shared, "alice");
         worker.waiting_for_network = true;
@@ -10383,14 +10402,20 @@ mod tests {
 
         let (commands, receiver) = mpsc::unbounded_channel();
         commands
-            .send(Command::Player(PlayerCommand::Load(
-                crate::player::LoadSpec::default(),
-            )))
+            .send(Command::Player {
+                command: PlayerCommand::Load(crate::player::LoadSpec::default()),
+                request: Some(42),
+            })
             .unwrap();
         commands.send(Command::Shutdown).unwrap();
         runtime.block_on(worker.run(receiver));
 
         assert!(worker.resume.is_none());
+        assert!(
+            events
+                .try_iter()
+                .any(|event| matches!(event, Event::LocalStartRejected { request: 42, .. }))
+        );
         assert!(worker.waiting_for_network);
     }
 

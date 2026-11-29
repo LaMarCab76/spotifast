@@ -159,8 +159,61 @@ struct RemoteOrigin {
     device: String,
     uri: String,
     view_tracks: Arc<[String]>,
-    /// Queue head observed for this receiver and its current song before a replacement.
-    queued_step: Option<(String, String)>,
+    /// Consecutive heads observed on this receiver. The playback poll can lag behind the queue.
+    queue_path: Vec<String>,
+}
+
+impl RemoteOrigin {
+    fn follows_queue(&self, from: &str, to: &str) -> bool {
+        self.queue_path.first().is_some_and(|head| head == from)
+            && self.queue_path.iter().skip(1).any(|song| song == to)
+    }
+
+    fn align_queue(&mut self, playing: &str) {
+        match self.queue_path.iter().position(|uri| uri == playing) {
+            Some(0) => {}
+            Some(index) => {
+                self.queue_path.drain(..index);
+            }
+            None => self.queue_path.clear(),
+        }
+    }
+
+    fn observe_queue(&mut self, playing: &str, queue: &Queue) {
+        let Some(current) = queue.currently_playing.as_ref().map(PlayableItem::uri) else {
+            return;
+        };
+        let index = if current == playing {
+            0
+        } else if let Some(index) = self.queue_path.iter().position(|uri| uri == current) {
+            index
+        } else {
+            return;
+        };
+        let next = queue.queue.first().map(PlayableItem::uri);
+        if self.queue_path.get(index + 1).map(String::as_str) == next {
+            return;
+        }
+        // A change at an anchor invalidates every later step derived from it.
+        self.queue_path.truncate(index + 1);
+        if let Some(next) = next
+            && next != current
+        {
+            if self.queue_path.is_empty() {
+                self.queue_path.push(current.to_owned());
+            }
+            self.queue_path.push(next.to_owned());
+        }
+    }
+}
+
+/// The local occurrence that actually supplied a collection, before another load was requested.
+struct ConfirmedLocalOrigin {
+    uri: String,
+    song: String,
+    sequence: u64,
+    device: Option<String>,
+    view_tracks: Arc<[String]>,
 }
 
 fn follows_in_view(tracks: &[String], previous: &str, uri: &str) -> bool {
@@ -897,6 +950,7 @@ pub struct App {
     assumed_context: Option<AssumedContext>,
     /// The last context reported for the current remote device and item.
     remote_context: Option<RemoteOrigin>,
+    confirmed_local_origin: Option<ConfirmedLocalOrigin>,
     play_origin_serial: u64,
     last_now_playing_uri: Option<String>,
     last_now_playing_sequence: u64,
@@ -1562,6 +1616,7 @@ impl App {
             shared_rate_limited_at: None,
             assumed_context: None,
             remote_context: None,
+            confirmed_local_origin: None,
             play_origin_serial: 0,
             last_now_playing_uri: None,
             last_now_playing_sequence: 0,
@@ -2238,31 +2293,21 @@ impl App {
         let Some(origin) = &mut self.remote_context else {
             return;
         };
-        let Some(remote) = self.remote.as_ref().filter(|remote| {
-            remote.received_at.elapsed() < REMOTE_FRESH
-                && remote.origin_device() == Some(origin.device.as_str())
-        }) else {
-            origin.queued_step = None;
+        let playing = self
+            .remote
+            .as_ref()
+            .filter(|snapshot| {
+                snapshot.received_at.elapsed() < REMOTE_FRESH
+                    && snapshot.origin_device() == Some(origin.device.as_str())
+            })
+            .and_then(|snapshot| snapshot.state.item.as_ref());
+        let Some(playing) = playing.map(PlayableItem::uri) else {
+            origin.queue_path.clear();
             return;
         };
-        let from = remote.state.item.as_ref().map(PlayableItem::uri);
-        if let Some(from) = from
-            && let Some(queue) = self.queue.get()
-            && queue
-                .currently_playing
-                .as_ref()
-                .is_some_and(|item| item.uri() == from)
-        {
-            origin.queued_step = queue
-                .queue
-                .first()
-                .map(|next| (from.to_owned(), next.uri().to_owned()));
-        } else if origin
-            .queued_step
-            .as_ref()
-            .is_some_and(|(anchor, _)| Some(anchor.as_str()) != from)
-        {
-            origin.queued_step = None;
+        origin.align_queue(playing);
+        if let Some(queue) = self.queue.get() {
+            origin.observe_queue(playing, queue);
         }
     }
 
@@ -2325,11 +2370,17 @@ impl App {
                         reported == Some(assumed.uri.as_str())
                             || assumed.track.as_deref() == Some(uri)
                             || (assumed.confirmed
-                                && assumed.remote_track_continues(
+                                && (assumed.remote_track_continues(
                                     uri,
                                     self.queue.get(),
                                     self.intent_track.as_ref(),
-                                ))
+                                ) || self.remote_context.as_ref().is_some_and(|origin| {
+                                    Some(origin.device.as_str()) == device
+                                        && origin.uri == assumed.uri
+                                        && assumed.track.as_deref().is_some_and(|previous| {
+                                            origin.follows_queue(previous, uri)
+                                        })
+                                })))
                     })
             }
         };
@@ -2395,19 +2446,12 @@ impl App {
                     .filter(|origin| origin.device == device && origin.uri == assumed.uri)
                 {
                     origin.view_tracks = Arc::clone(&assumed.view_tracks);
-                    if origin
-                        .queued_step
-                        .as_ref()
-                        .is_some_and(|(from, _)| Some(from.as_str()) != track_uri)
-                    {
-                        origin.queued_step = None;
-                    }
                 } else {
                     self.remote_context = Some(RemoteOrigin {
                         device: device.to_owned(),
                         uri: assumed.uri.clone(),
                         view_tracks: Arc::clone(&assumed.view_tracks),
-                        queued_step: None,
+                        queue_path: Vec::new(),
                     });
                 }
             }
@@ -4073,6 +4117,7 @@ impl App {
         self.devices_confirmed_at = None;
         self.pending_remote_volume = None;
         self.local_transfer_sequence = None;
+        self.confirmed_local_origin = None;
         self.queue_start_pending = None;
         self.assumed_context = None;
         self.remote_context = None;
@@ -4218,13 +4263,35 @@ impl App {
                 .as_ref()
                 .is_some_and(|origin| origin.target == Target::Local)
         {
-            self.clear_local_start();
+            self.clear_local_start(None);
             self.toast_error(message);
         }
     }
 
-    fn clear_local_start(&mut self) {
-        self.assumed_context = None;
+    fn clear_local_start(&mut self, incoming: Option<&LocalState>) {
+        let actual = incoming.unwrap_or(&self.local);
+        let previous = self.confirmed_local_origin.as_ref().filter(|previous| {
+            actual.connected
+                && actual.is_active()
+                && !actual.is_autoplaying()
+                && self.local_transfer_sequence != Some(actual.track_sequence)
+                && previous.device == self.local_device_id
+                && previous.sequence == actual.track_sequence
+                && actual
+                    .track
+                    .as_ref()
+                    .is_some_and(|track| track.uri == previous.song)
+        });
+        if let (Some(origin), Some(previous)) = (&mut self.assumed_context, previous) {
+            origin.uri.clone_from(&previous.uri);
+            origin.track = Some(previous.song.clone());
+            origin.view_tracks = Arc::clone(&previous.view_tracks);
+            origin.waiting_local_sequence = None;
+            origin.confirmed = true;
+            origin.after_poll = self.remote_poll_seq;
+        } else {
+            self.assumed_context = None;
+        }
         self.intent_track = None;
         self.optimistic_playing = None;
         self.queue_start_pending = None;
@@ -4250,13 +4317,16 @@ impl App {
         let active_uri = state.track.as_ref().map(|track| track.uri.as_str());
         let changed_song = active_uri != self.local.track.as_ref().map(|track| track.uri.as_str());
         if let Some(failed) = failed_load.as_deref()
-            && state.is_active()
-            && active_uri != Some(failed)
+            && (!state.is_active() || active_uri != Some(failed))
             && self.assumed_context.as_ref().is_some_and(|origin| {
-                origin.waiting_local_sequence.is_some() && origin.track.as_deref() == Some(failed)
+                origin.waiting_local_sequence == Some(state.track_sequence)
+                    && origin.track.as_deref() == Some(failed)
             })
         {
-            self.clear_local_start();
+            self.clear_local_start(Some(&state));
+        }
+        if !state.connected || !state.is_active() || state.is_autoplaying() {
+            self.confirmed_local_origin = None;
         }
         let mut waiting_for_load = false;
         if let Some(origin) = &mut self.assumed_context
@@ -8855,9 +8925,7 @@ impl App {
                                     |(item, previous)| {
                                         item == previous
                                             || follows_in_view(&origin.view_tracks, previous, item)
-                                            || origin.queued_step.as_ref().is_some_and(
-                                                |(from, to)| from == previous && to == item,
-                                            )
+                                            || origin.follows_queue(previous, item)
                                     },
                                 )
                         });
@@ -8876,7 +8944,7 @@ impl App {
                                         device: id.clone(),
                                         uri: uri.clone(),
                                         view_tracks: Arc::default(),
-                                        queued_step: None,
+                                        queue_path: Vec::new(),
                                     }
                                 });
                         }
@@ -8886,6 +8954,9 @@ impl App {
                             reported.as_deref(),
                             device.as_deref(),
                         );
+                        if let (Some(origin), Some(item)) = (&mut self.remote_context, item_uri) {
+                            origin.align_queue(item);
+                        }
                         self.remote = state.map(|state| RemoteSnapshot {
                             origin_device_id: device,
                             state,
@@ -15748,9 +15819,33 @@ impl App {
                 .and_then(|remote| self.observed_remote_origin(remote))
                 .or_else(|| self.resume_context.clone().filter(|_| same_song))
         };
-        self.resume_device = device
-            .map(str::to_owned)
-            .or_else(|| self.resume_device.clone().filter(|_| same_song));
+        let observed_device = device.map(str::to_owned);
+        if now.local && self.local.connected && !self.local.is_autoplaying() {
+            self.confirmed_local_origin = context.as_ref().map(|uri| ConfirmedLocalOrigin {
+                uri: uri.clone(),
+                song: now.uri.clone(),
+                sequence: self.local.track_sequence,
+                device: observed_device.clone(),
+                view_tracks: assumed
+                    .map(|origin| Arc::clone(&origin.view_tracks))
+                    .or_else(|| {
+                        self.confirmed_local_origin
+                            .as_ref()
+                            .filter(|old| {
+                                old.uri == *uri
+                                    && old.device == observed_device
+                                    && old.song == now.uri
+                                    && old.sequence == self.local.track_sequence
+                            })
+                            .map(|old| Arc::clone(&old.view_tracks))
+                    })
+                    .unwrap_or_default(),
+            });
+        } else {
+            self.confirmed_local_origin = None;
+        }
+        self.resume_device =
+            observed_device.or_else(|| self.resume_device.clone().filter(|_| same_song));
         self.resume_context = context;
         self.resume_track = Some(now.uri.clone());
         self.resume_position_ms = now.position_ms;
@@ -17796,6 +17891,90 @@ mod tests {
     }
 
     #[test]
+    fn a_rejected_local_replacement_restores_only_the_still_playing_occurrence() {
+        let a = "spotify:track:a";
+        let b = "spotify:track:b";
+        let p = "spotify:playlist:first";
+        let q = "spotify:album:replacement";
+        for command_rejected in [false, true] {
+            let mut app = test_app("prior-local-origin");
+            app.local_ready = true;
+            app.local_device_id = Some("local".into());
+            app.local.connected = true;
+            app.play_request_from(PlayRequest::tracks(vec![a.into()]), false, Some(p.into()));
+            app.handle_local(LocalState {
+                connected: true,
+                playback: Playback::Playing,
+                track_sequence: 4,
+                track: Some(crate::player::LocalTrack {
+                    uri: a.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            assert_eq!(app.playing_context_uri().as_deref(), Some(p));
+            app.play_request_from(PlayRequest::tracks(vec![b.into()]), false, Some(q.into()));
+            // Another unconfirmed request cannot replace the evidence for A.
+            app.play_request_from(PlayRequest::tracks(vec![b.into()]), false, Some(q.into()));
+            assert_eq!(app.playing_context_uri().as_deref(), Some(q));
+            if command_rejected {
+                app.local_start_rejected(app.play_origin_serial, "refused".into());
+            } else {
+                app.handle_local(LocalState {
+                    failed_load_uri: Some(b.into()),
+                    error: Some("unavailable".into()),
+                    ..app.local.clone()
+                });
+            }
+            assert_eq!(app.playing_context_uri().as_deref(), Some(p));
+            app.save_session();
+            assert_eq!(app.resume_context.as_deref(), Some(p));
+
+            // A successful new occurrence owns subsequent rollbacks, even if
+            // another request fails on the same receiver.
+            app.play_request_from(PlayRequest::tracks(vec![b.into()]), false, Some(q.into()));
+            app.handle_local(LocalState {
+                track: Some(crate::player::LocalTrack {
+                    uri: b.into(),
+                    ..Default::default()
+                }),
+                track_sequence: 5,
+                error: None,
+                ..app.local.clone()
+            });
+            app.play_request_from(PlayRequest::tracks(vec![a.into()]), false, Some(p.into()));
+            app.local_start_rejected(app.play_origin_serial, "refused".into());
+            assert_eq!(app.playing_context_uri().as_deref(), Some(q));
+        }
+    }
+
+    #[test]
+    fn a_failed_load_from_idle_clears_only_its_own_preview() {
+        let mut app = headless_app();
+        let song = "spotify:track:requested";
+        let origin = "spotify:album:filtered";
+        app.local.connected = true;
+        app.play_request_from(
+            PlayRequest::tracks(vec![song.into()]),
+            false,
+            Some(origin.into()),
+        );
+        for failed in ["spotify:track:previous", song] {
+            app.handle_local(LocalState {
+                failed_load_uri: Some(failed.into()),
+                error: Some(crate::player::AUDIO_KEY_REFUSED.into()),
+                ..app.local.clone()
+            });
+            assert_eq!(
+                app.playing_context_uri().as_deref(),
+                (failed != song).then_some(origin)
+            );
+        }
+        assert!(app.intent_track.is_none());
+        assert!(app.assumed_context.is_none());
+    }
+
+    #[test]
     fn only_a_failed_load_of_the_requested_local_track_retires_its_origin() {
         let a = "spotify:track:playing";
         let b = "spotify:track:requested";
@@ -17868,6 +18047,9 @@ mod tests {
                 PlayRequest::context("spotify:album:second-replacement"),
                 false,
             );
+            let queue_is_ahead = queue_update
+                .as_ref()
+                .is_some_and(|(current, _)| *current == b);
             if let Some((current, next)) = queue_update {
                 let Loadable::Loaded(queue) = loaded_queue(current, &next) else {
                     unreachable!()
@@ -17883,6 +18065,15 @@ mod tests {
                 &mut app,
                 Some(playback_origin_state("speaker", b, None, true)),
             );
+            if queue_is_ahead {
+                // B's queue already named C. The next playback poll can arrive
+                // while a new queue read is still outstanding.
+                app.queue = Loadable::Loading;
+                report_playback_origin(
+                    &mut app,
+                    Some(playback_origin_state("speaker", c, None, true)),
+                );
+            }
             app.handle_api(ApiResponse::Remote {
                 action: RemoteAction::Start {
                     request: app.play_origin_serial,

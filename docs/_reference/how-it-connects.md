@@ -875,3 +875,17 @@ refresh window as Now playing. It does not request follow status. A missing
 portrait, offline session, episode or local file without a Spotify artist
 keeps the album art behind the lyrics. Delayed results are cached by artist;
 a previous artist's portrait is never shown behind the current song.
+
+
+## Spotify Jam on this computer
+
+Opening the device picker with Soloist active reads Social Connect's current
+Jam through the verified account's existing playback authorization. A visible
+active Jam refreshes every fifteen seconds. Starting requires an explicit
+click, a fresh check for an existing Jam and confirmation from the bound
+Soloist receiver that it is active. The activation request uses the configured
+proxy, with redirects and automatic retries disabled, then a read verifies
+the session identifier. If the outcome is unknown, **Check status** reads it
+again. Spotify rate limits also apply. A Jam invitation comes from the host's
+join URI or Spotify invitation URL and is copied to the clipboard only on request.
+No participant profiles are stored. Signing out discards the invitation.

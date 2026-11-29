@@ -69,9 +69,9 @@ pub fn build_client(proxy: &ProxyConfig) -> Result<reqwest::Client, String> {
         .map_err(|error| error.without_url().to_string())
 }
 
-/// Collection mutations must not be replayed after an uncertain response.
+/// Spotify mutations must not be replayed after an uncertain response.
 /// Keep the configured proxy and user agent, but disable retries and redirects.
-pub(crate) fn build_collection_client(proxy: &ProxyConfig) -> Result<reqwest::Client, String> {
+pub(crate) fn build_mutation_client(proxy: &ProxyConfig) -> Result<reqwest::Client, String> {
     client_builder(proxy)?
         .retry(reqwest::retry::never())
         .redirect(reqwest::redirect::Policy::none())
@@ -147,7 +147,7 @@ mod tests {
     fn invalid_proxy_configuration_never_falls_back_to_a_direct_client() {
         let invalid = ProxyConfig::Invalid("Proxy port must be a number".into());
         assert!(Http::from_proxy(&invalid).is_err());
-        assert!(build_collection_client(&invalid).is_err());
+        assert!(build_mutation_client(&invalid).is_err());
         assert!(build_blocking(&invalid, Duration::from_secs(1)).is_err());
     }
 

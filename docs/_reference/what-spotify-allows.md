@@ -156,8 +156,8 @@ clients. Spotifast uses its session for:
 
 Where no public API covers a feature, Spotifast may read the private
 endpoints Spotify's own apps use, through the librespot session. These
-requests only read; the one exception is pre-save on upcoming album pages,
-which writes only when the user presses the button. Requests to Spotify's
+requests normally only read. Pre-saving an upcoming album and starting a Jam
+are explicit user actions that can change Spotify state. Requests to Spotify's
 client API go into librespot first: a pull request upstream, carried in
 Spotifast's librespot fork until a librespot release includes it. Pathfinder
 queries, which librespot does not make, stay in Spotifast. Spotify can change
@@ -183,6 +183,13 @@ redirected. Spotify/phone volume events change that output level before the
 source is reset, so Spotify's indicator returns to 100%. Windows capture
 comes after source volume, which the visualizers undo, and cannot provide an
 audible EQ route.
+
+### Spotify Jam
+
+With **This computer · Soloist** active, the device picker offers **Start Jam**
+to a Premium host. **Copy invitation** shares the current Jam. The existing
+Spotify access session contacts Social Connect. Soloist continues playing.
+The host can manage participants or end the Jam in Spotify's official app.
 
 ## librespot playback
 
@@ -241,7 +248,7 @@ The Web API and librespot do not provide these features:
   support its protocol. Spotifast's pins are local and are stored in
   `settings.json`. See [issue #31](https://github.com/crmne/spotifast/issues/31).
 - **Editing playlist folders.** librespot can only read them.
-- **Smart Shuffle, Jam, Blend, and similar Spotify features.** Spotify
+- **Smart Shuffle, Blend, and similar Spotify features.** Spotify
   generates these for its own clients. Spotifast only has plain shuffle.
   A Blend that a Spotify app already made opens like any playlist, with
   who added each song, but Spotifast cannot start or manage one.

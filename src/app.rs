@@ -3518,13 +3518,7 @@ impl App {
         if self.selected_device.as_deref() == Some(id.as_str()) {
             self.selected_device = None;
         }
-        if self
-            .remote
-            .as_ref()
-            .and_then(|remote| remote.state.device.as_ref())
-            .and_then(|device| device.id.as_deref())
-            == Some(id.as_str())
-        {
+        if self.remote.as_ref().and_then(RemoteSnapshot::origin_device) == Some(id.as_str()) {
             self.remote = None;
             self.remote_context = None;
             self.remote_poll_seq += 1;
@@ -25423,14 +25417,20 @@ mod tests {
     #[test]
     fn stopping_soloist_clears_its_stale_snapshot_but_keeps_other_players() {
         let mut app = test_app("soloist-stop");
-        for id in ["soloist", "speaker"] {
+        for (reported, inferred, id) in [
+            (Some("soloist"), None, "soloist"),
+            (Some("speaker"), None, "speaker"),
+            (None, Some("soloist"), "soloist"),
+            (None, Some("speaker"), "speaker"),
+            (Some("speaker"), Some("soloist"), "speaker"),
+        ] {
             app.soloist_device_id = Some("soloist".into());
             app.selected_device = Some(id.into());
             app.remote = Some(RemoteSnapshot {
-                origin_device_id: None,
+                origin_device_id: inferred.map(str::to_owned),
                 state: PlaybackState {
                     device: Some(Device {
-                        id: Some(id.into()),
+                        id: reported.map(str::to_owned),
                         ..Default::default()
                     }),
                     ..Default::default()

@@ -17588,7 +17588,8 @@ mod tests {
 
     #[test]
     fn a_known_device_switch_clears_the_saved_origin_for_the_same_track() {
-        let mut app = headless_app();
+        let mut app = test_app("device-switch-saved-origin");
+        app.local_ready = true;
         let song = "spotify:track:shared";
         report_playback_origin(
             &mut app,
@@ -36231,7 +36232,8 @@ mod tests {
     fn a_late_play_search_never_overrides_a_newer_choice() {
         // #given
         let ctx = egui::Context::default();
-        let mut app = headless_app();
+        let mut app = test_app("play-search-precedence");
+        app.local_ready = true;
         let queue: std::sync::Arc<std::sync::Mutex<Vec<ControlCommand>>> = Default::default();
         app.control_commands = Some(std::sync::Arc::clone(&queue));
         let search = |query: &str| ControlCommand::PlaySearch {

@@ -2036,6 +2036,9 @@ pub struct SessionState {
     /// What was playing when the app closed, to resume from a cold start.
     pub last_context: Option<String>,
     pub last_track: Option<String>,
+    /// Last receiver known to play the saved song. Older sessions omit it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_playback_device: Option<String>,
     pub last_position_ms: u32,
     /// Manually queued songs to restore with the remembered track.
     ///

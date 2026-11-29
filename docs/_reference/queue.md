@@ -149,6 +149,8 @@ not consume a queue row or restore an older queue saved on this computer.
    resume the last song, it restores your queued songs and playlist position,
    and the playlist carries on after that song, even when it was paused or
    playing from a sorted view when you closed the app.
+   If you close Spotifast while another device is still starting a song, it
+   saves the last song, collection and receiver that playback confirmed.
 
    A song the playlist no longer holds, such as a recommendation that followed
    its end, plays on its own at its saved position, followed by your queued

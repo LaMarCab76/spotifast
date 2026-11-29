@@ -6,7 +6,7 @@ msgstr ""
 "Project-Id-Version: Spotifast\n"
 "Report-Msgid-Bugs-To: https://github.com/crmne/spotifast/issues/new?"
 "template=translation.yml\n"
-"POT-Creation-Date: 2026-11-06 12:44-0300\n"
+"POT-Creation-Date: 2026-11-29 14:09-0300\n"
 "PO-Revision-Date: 2026-10-02 20:30+0300\n"
 "Last-Translator: Barış Berke Çetin <brsberkectn@gmail.com>\n"
 "Language-Team: Turkish\n"
@@ -121,7 +121,7 @@ msgid "Albums"
 msgstr "Albümler"
 
 #: src/ui/sidebar.rs:1186 src/model.rs:825 src/ui/library.rs:22
-#: src/ui/search.rs:540 src/ui/now_playing.rs:321
+#: src/ui/search.rs:540 src/ui/now_playing.rs:361
 msgid "Artists"
 msgstr "Sanatçılar"
 
@@ -227,11 +227,11 @@ msgid "Click to change the visualizer"
 msgstr "Görselleştiriciyi değiştirmek için tıklayın"
 
 #: src/ui/player_bar.rs:622 src/ui/lyrics.rs:76 src/ui/lyrics.rs:921
-#: src/ui/now_playing.rs:47
+#: src/ui/now_playing.rs:53
 msgid "Nothing playing"
 msgstr "Hiçbir şey çalmıyor"
 
-#: src/ui/player_bar.rs:628 src/app.rs:11186 src/ui/now_playing.rs:48
+#: src/ui/player_bar.rs:628 src/app.rs:11186 src/ui/now_playing.rs:54
 msgid "Pick a song, album, or playlist"
 msgstr "Bir şarkı, albüm veya çalma listesi seçin"
 
@@ -292,25 +292,25 @@ msgstr "Çalma konumu (%)"
 msgid "Leave full screen (Esc)"
 msgstr "Tam ekrandan çık (Esc)"
 
-#: src/ui/player_bar.rs:1183 src/ui/player_panel.rs:159 src/ui/keys.rs:313
+#: src/ui/player_bar.rs:1183 src/ui/player_panel.rs:204 src/ui/keys.rs:313
 msgid "Full screen lyrics"
 msgstr "Tam ekran şarkı sözleri"
 
-#: src/ui/player_bar.rs:1205 src/ui/player_panel.rs:91 src/ui/queue.rs:23
+#: src/ui/player_bar.rs:1205 src/ui/player_panel.rs:136 src/ui/queue.rs:23
 #: src/ui/queue.rs:53 src/ui/queue.rs:183
 msgid "Queue"
 msgstr "Sıra"
 
-#: src/ui/player_bar.rs:1231 src/ui/player_panel.rs:96 src/ui/lyrics.rs:45
+#: src/ui/player_bar.rs:1231 src/ui/player_panel.rs:141 src/ui/lyrics.rs:45
 #: src/ui/lyrics.rs:838
 msgid "Lyrics"
 msgstr "Şarkı Sözleri"
 
-#: src/ui/player_bar.rs:1252 src/ui/player_panel.rs:86 src/ui/queue.rs:368
+#: src/ui/player_bar.rs:1252 src/ui/player_panel.rs:131 src/ui/queue.rs:368
 msgid "Now playing"
 msgstr "Şu an çalıyor"
 
-#: src/ui/player_bar.rs:1271 src/ui/player_panel.rs:101 src/ui/friends.rs:24
+#: src/ui/player_bar.rs:1271 src/ui/player_panel.rs:146 src/ui/friends.rs:24
 msgid "Listening activity"
 msgstr "Dinleme etkinliği"
 
@@ -334,7 +334,7 @@ msgstr "Bu cihazın ses düzeyi Spotifast üzerinden değiştirilemez"
 msgid "Connect to a device"
 msgstr "Bir cihaza bağlan"
 
-#: src/ui/player_panel.rs:147
+#: src/ui/player_panel.rs:192
 msgid "Collapse player"
 msgstr "Oynatıcıyı daralt"
 
@@ -588,7 +588,7 @@ msgctxt "artist"
 msgid "Unfollow"
 msgstr "Takipten çık"
 
-#: src/ui/widgets.rs:1286 src/ui/artist.rs:560 src/ui/now_playing.rs:258
+#: src/ui/widgets.rs:1286 src/ui/artist.rs:560 src/ui/now_playing.rs:298
 msgctxt "artist"
 msgid "Follow"
 msgstr "Takip et"
@@ -2938,7 +2938,7 @@ msgstr "Yayımlanmaya geri sayım"
 
 #. Translators: {count} is the number of people who listened
 #. to an artist in the last 28 days, as Spotify counts them.
-#: src/ui/artist.rs:487 src/ui/now_playing.rs:279
+#: src/ui/artist.rs:487 src/ui/now_playing.rs:319
 #, rust-format
 msgid "{count} monthly listener"
 msgid_plural "{count} monthly listeners"
@@ -2958,7 +2958,7 @@ msgstr[1] "{count} takipçi"
 msgid "Starting…"
 msgstr "Başlatılıyor…"
 
-#: src/ui/artist.rs:558 src/ui/now_playing.rs:256
+#: src/ui/artist.rs:558 src/ui/now_playing.rs:296
 msgctxt "artist"
 msgid "Following"
 msgstr "Takip ediliyor"
@@ -4342,19 +4342,19 @@ msgstr ""
 "sürücüsünü yükleyin veya sanal makine için GPU hızlandırmayı açın. Daha "
 "fazlasını okumak için {url} açılsın mı?"
 
-#: src/ui/now_playing.rs:214
+#: src/ui/now_playing.rs:254
 msgid "About the artist"
 msgstr "Sanatçı hakkında"
 
-#: src/ui/now_playing.rs:356
+#: src/ui/now_playing.rs:396
 msgid "Next in queue"
 msgstr "Sırada sonraki"
 
-#: src/ui/now_playing.rs:364
+#: src/ui/now_playing.rs:404
 msgid "Open queue"
 msgstr "Sırayı aç"
 
-#: src/ui/now_playing.rs:406
+#: src/ui/now_playing.rs:446
 msgid "Nothing else is queued."
 msgstr "Sırada başka bir şey yok."
 

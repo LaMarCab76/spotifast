@@ -16,6 +16,15 @@ const PLAYBACK_DIRTY_ID: &str = "playback-settings-dirty";
 pub(crate) const PERSONAL_APP_FOCUS_ID: &str = "focus-personal-app-setup";
 const SETTINGS_FILTER_ID: &str = "settings-filter";
 
+pub(crate) fn focus_spotify_access(ctx: &egui::Context, locale: crate::i18n::Locale) {
+    ctx.data_mut(|data| {
+        data.insert_temp(
+            egui::Id::new(SETTINGS_FILTER_ID),
+            gettext(locale, "Spotify access").into_owned(),
+        )
+    });
+}
+
 use super::skin_cards::{self, Card};
 use crate::skin_previews::BUILT_IN;
 

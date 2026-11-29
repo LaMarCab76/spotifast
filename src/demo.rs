@@ -1517,6 +1517,10 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
                     app.remote = None;
                 }
             }
+            "jam" | "jam-active" => {
+                app.show_devices = true;
+                app.jam.demo_active = Some(surface == "jam-active");
+            }
             "devices" => app.show_devices = true,
             // Home while Spotify has yet to answer for its shelves.
             "home-loading" => {
@@ -2712,6 +2716,38 @@ mod tests {
             playing_before,
             "opening the countdown does not play"
         );
+        app.backend.shutdown();
+    }
+
+    #[cfg(feature = "demo")]
+    #[test]
+    fn soloist_jam_picker_starts_and_copies_without_changing_player() {
+        use egui::accesskit::{Action as Accessible, Role};
+        let (ctx, mut app) = accessible_app("soloist-jam-controls");
+        apply_flags(&mut app, Some("playlist:pl1"), Some("soloist-playing,jam"));
+        let target = app.selected_device.clone();
+        let current = app.playing_context_uri();
+        // The eframe logic callback normally runs before drawing.
+        app.background_frame(&ctx);
+        accessible_frame(&ctx, &mut app, vec![]);
+        let tree = accessible_frame(&ctx, &mut app, vec![]);
+        let start = accessible_node(&tree, "Start Jam", Role::Button);
+        accessible_frame(
+            &ctx,
+            &mut app,
+            vec![accessible_action(start, Accessible::Click, None)],
+        );
+        let tree = accessible_frame(&ctx, &mut app, vec![]);
+        let copy = accessible_node(&tree, "Copy invitation", Role::Button);
+        accessible_frame(
+            &ctx,
+            &mut app,
+            vec![accessible_action(copy, Accessible::Click, None)],
+        );
+        let tree = accessible_frame(&ctx, &mut app, vec![]);
+        accessible_node(&tree, "Copied", Role::Button);
+        assert_eq!(app.selected_device, target);
+        assert_eq!(app.playing_context_uri(), current);
         app.backend.shutdown();
     }
 

@@ -110,6 +110,27 @@ impl Client {
         *self.endpoint.write().unwrap_or_else(|e| e.into_inner()) = Endpoint::default();
     }
 
+    /// Verify the bound receiver without transferring or starting playback.
+    pub(crate) async fn confirm_active(&self, device_id: &str) -> bool {
+        let port = || {
+            let endpoint = self.endpoint.read().unwrap_or_else(|p| p.into_inner());
+            endpoint
+                .device
+                .as_ref()
+                .filter(|device| device.id.as_deref() == Some(device_id))?;
+            endpoint.port
+        };
+        let Some(bound) = port() else { return false };
+        self.rpc(
+            bound,
+            json!({"command":"get_state"}),
+            Some("playback_state"),
+        )
+        .await
+        .is_ok_and(|state| state["is_active"] == true)
+            && port() == Some(bound)
+    }
+
     pub async fn dispatch(&self, request: &ApiRequest) -> Option<ApiResponse> {
         let (port, device, active) = {
             let state = self.endpoint.read().unwrap_or_else(|e| e.into_inner());

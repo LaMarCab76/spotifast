@@ -1,5 +1,7 @@
 //! The application: state, event handling, and the actions views ask for.
 
+mod jam;
+
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -485,6 +487,7 @@ pub struct App {
     pub soloist_status: crate::soloist::Status,
     pub soloist_audio: bool,
     pub soloist_onboarding: crate::settings::SoloistOnboarding,
+    pub(crate) jam: jam::JamPanel,
     pub soloist_key: String,
     pub soloist_device_id: Option<String>,
     pub soloist_update: Option<String>,
@@ -543,6 +546,8 @@ pub struct App {
     /// This computer's audio outputs, listed when the device picker asks.
     pub output_devices: Loadable<Vec<fastframe_audio::DeviceInfo>>,
     devices_fetched_at: Option<Instant>,
+    /// A failed refresh throttles the next poll but cannot confirm an active receiver.
+    devices_confirmed_at: Option<Instant>,
     pub selected_device: Option<String>,
     pub queue: Loadable<Queue>,
     queue_fetched_at: Option<Instant>,
@@ -1278,6 +1283,7 @@ impl App {
             soloist_status: crate::soloist::Status::Off,
             soloist_audio: false,
             soloist_onboarding,
+            jam: Default::default(),
             soloist_key: String::new(),
             soloist_device_id: None,
             soloist_update: None,
@@ -1310,6 +1316,7 @@ impl App {
             devices_loading: false,
             output_devices: Loadable::NotLoaded,
             devices_fetched_at: None,
+            devices_confirmed_at: None,
             selected_device: None,
             queue: if session.last_track.is_some() && !session.last_queue_rows.is_empty() {
                 // The queue as it was at close, shown until something
@@ -3100,6 +3107,7 @@ impl App {
                 } => {
                     self.receive_account_caches(&account_id, generation, playlists, home);
                 }
+                Event::Jam { generation, result } => self.receive_jam(generation, result),
                 Event::FriendActivity { generation, result } => {
                     self.receive_friends(generation, result)
                 }
@@ -3215,6 +3223,7 @@ impl App {
     }
 
     fn clear_soloist_target(&mut self) {
+        self.jam.reset();
         let Some(id) = self.soloist_device_id.take() else {
             return;
         };
@@ -3412,6 +3421,7 @@ impl App {
             }
             AuthStatus::WaitingForBrowser { url } => self.sign_in_url = Some(url.clone()),
             AuthStatus::SignedOut => {
+                self.jam.reset();
                 self.soloist_key.clear();
                 self.soloist_device_id = None;
                 self.soloist_status = crate::soloist::Status::Off;
@@ -3460,6 +3470,9 @@ impl App {
 
     /// Retries the Home shelf when local playback becomes ready after Home.
     fn handle_playback(&mut self, status: LocalPlayback) {
+        if !matches!(status, LocalPlayback::Ready { .. }) {
+            self.jam.reset();
+        }
         match &status {
             LocalPlayback::Ready { device_id } => {
                 self.local_device_id = Some(device_id.clone());
@@ -3714,6 +3727,8 @@ impl App {
 
     /// Clears account data while preserving request serials that reject late answers.
     fn reset_data(&mut self) {
+        self.jam.reset();
+        self.devices_confirmed_at = None;
         self.pending_remote_volume = None;
         self.local_transfer_sequence = None;
         self.queue_start_pending = None;
@@ -4483,6 +4498,9 @@ impl App {
     }
 
     fn tick(&mut self, ctx: &egui::Context) {
+        self.update_jam(
+            !self.window_hidden && !ctx.input(|input| input.viewport().minimized.unwrap_or(false)),
+        );
         self.poll_custom_themes(ctx);
         self.request_lyrics_artist();
         self.retry_soloist_when_due(ctx);
@@ -8281,6 +8299,7 @@ impl App {
                 }
             },
             ApiResponse::Devices(result) => {
+                self.devices_confirmed_at = result.is_ok().then(Instant::now);
                 self.devices_loading = false;
                 self.devices_fetched_at = Some(Instant::now());
                 match result {
@@ -13291,7 +13310,16 @@ impl App {
                     self.backend.send(Command::ActivateReceiver(receiver));
                 }
             }
+            Action::StartJam => self.request_jam(crate::jam::Operation::Start),
+            Action::CheckJam => self.request_jam(crate::jam::Operation::Read),
+            Action::CopyJam => self.copy_jam(ctx),
+            Action::ConfigureJamAccess => {
+                self.show_devices = false;
+                self.open(Page::Settings);
+                crate::ui::settings::focus_spotify_access(ctx, self.locale);
+            }
             Action::RefreshDevices => {
+                self.request_jam(crate::jam::Operation::Read);
                 self.devices_fetched_at = None;
                 self.refresh_devices();
                 self.backend.send(Command::DiscoverReceivers);
@@ -24003,7 +24031,7 @@ mod tests {
         }
     }
 
-    fn test_app(name: &str) -> App {
+    pub(super) fn test_app(name: &str) -> App {
         let root =
             std::env::temp_dir().join(format!("spotifast-{name}-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);

@@ -703,6 +703,12 @@ pub fn autostart() -> fastframe_autostart::Autostart {
 }
 
 pub enum Command {
+    Jam {
+        account: String,
+        device: String,
+        generation: u64,
+        operation: crate::jam::Operation,
+    },
     Soloist {
         enabled: bool,
         key: Option<String>,
@@ -983,6 +989,10 @@ pub struct LyricsRequest {
 }
 
 pub enum Event {
+    Jam {
+        generation: u64,
+        result: Result<Option<crate::jam::Session>, crate::jam::Failure>,
+    },
     Soloist(crate::soloist::Update),
     AudioCacheCleared(Result<crate::storage::AudioCleared, crate::storage::ClearAudioError>),
     /// The folder picked in the local files dialog; `None` when cancelled.
@@ -1873,6 +1883,8 @@ struct Worker {
     /// Friends' names and avatars and their playlists' names, kept between
     /// Friend activity polls.
     friend_names: Arc<tokio::sync::Mutex<session_reads::FriendNames>>,
+    // One in-flight Jam operation and one rate-limit window per login.
+    jam_gate: Arc<tokio::sync::Mutex<Option<(std::time::Instant, Duration)>>>,
     api: Arc<ApiGateway>,
     made_for_you: Arc<crate::made_for_you::MadeForYou>,
     new_releases: Arc<crate::new_releases::NewReleases>,
@@ -2006,6 +2018,7 @@ impl Worker {
             background_session: Arc::new(tokio::sync::Semaphore::new(4)),
             http,
             friend_names: Arc::default(),
+            jam_gate: Arc::default(),
             art,
             events,
             commands,
@@ -2879,6 +2892,14 @@ impl Worker {
                     self.playlist_header_lookup.enqueue(ids);
                     self.start_playlist_header_lookup();
                 }
+                Command::Jam {
+                    account,
+                    device,
+                    generation,
+                    operation,
+                } => {
+                    self.request_jam(account, device, generation, operation);
+                }
                 Command::SetPrereleaseSaved {
                     uri,
                     saved,
@@ -3510,6 +3531,7 @@ impl Worker {
         self.session.send_modify(|generation| *generation += 1);
         // Friends' names belong to the account that read them.
         self.friend_names = Arc::default();
+        self.jam_gate = Arc::default();
         self.connect = Arc::default();
         self.authorization_attempt += 1;
         if let Err(error) = self.credentials.revoke_spotify() {
@@ -4602,6 +4624,61 @@ impl Worker {
         });
     }
 
+    fn request_jam(
+        &self,
+        account: String,
+        device: String,
+        generation: u64,
+        operation: crate::jam::Operation,
+    ) {
+        use crate::jam::Failure;
+        let fail = |error| {
+            self.emit(Event::Jam {
+                generation,
+                result: Err(error),
+            })
+        };
+        let Some(engine) = self.engine.clone().filter(|engine| {
+            self.signed_in
+                && engine.session().username() == account
+                && same_account(&account, self.api.account().as_ref())
+        }) else {
+            return fail(Failure::Access);
+        };
+        let Some(soloist) = self.soloist.as_ref().map(|handle| handle.client.clone()) else {
+            return fail(Failure::Device);
+        };
+        let Ok(mut gate) = self.jam_gate.clone().try_lock_owned() else {
+            return fail(Failure::Unconfirmed);
+        };
+        if let Some((at, wait)) = *gate
+            && let Some(left) = wait.checked_sub(at.elapsed())
+        {
+            return fail(Failure::RateLimited(left));
+        }
+        let Ok(http) = crate::http::build_mutation_client(&self.engine_config.proxy) else {
+            return fail(Failure::Unavailable);
+        };
+        let mut cancelled = self.session.subscribe();
+        let events = self.events.clone();
+        let waker = self.waker.clone();
+        tokio::spawn(async move {
+            let result = tokio::select! {
+                biased;
+                _ = cancelled.changed() => return,
+                r = tokio::time::timeout(SESSION_READ_TIMEOUT, crate::jam::run(engine.session(), &http, &device, &soloist, operation)) => {
+                    r.unwrap_or(Err(if operation == crate::jam::Operation::Start { Failure::Unconfirmed } else { Failure::Unavailable }))
+                }
+            };
+            if let Err(Failure::RateLimited(wait)) = &result {
+                *gate = Some((std::time::Instant::now(), *wait));
+            }
+            drop(gate);
+            let _ = events.send(Event::Jam { generation, result });
+            waker.wake();
+        });
+    }
+
     fn set_prerelease_saved(&self, uri: String, saved: bool, generation: u64) {
         let session_generation = *self.session.borrow();
         let Some(engine) = self.engine.clone().filter(|_| self.signed_in) else {
@@ -4613,7 +4690,7 @@ impl Worker {
             });
             return;
         };
-        let http = crate::http::build_collection_client(&self.engine_config.proxy);
+        let http = crate::http::build_mutation_client(&self.engine_config.proxy);
         let commands = self.commands.clone();
         let mut cancelled = self.session.subscribe();
         tokio::spawn(async move {

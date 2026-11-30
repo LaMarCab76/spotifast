@@ -21,6 +21,9 @@ collection of the song still playing. If that song finishes a filtered list,
 Autoplay can still use it to start recommendations. If nothing is playing,
 the link clears. If the old list advances while the replacement is pending,
 its next song keeps the old collection even after the preview expires.
+A confirmed step back with **Previous** can also restore the old collection.
+If the old song stops before the new selection starts, the player waits for
+the requested selection. Autoplay can use the new list once it starts.
 When a collection does not specify a first song and a load fails, the
 preview lasts at most eight seconds from the start request. The player can
 still skip an unavailable item and continue the collection.
@@ -136,6 +139,8 @@ not consume a queue row or restore an older queue saved on this computer.
    the current song also leaves the next queued song in place until it plays.
    If you seek to the beginning and **Previous** returns to a song in your
    history, any copy of that song you queued separately stays in place.
+   If another Connect client seeks to zero at the same time, the built-in
+   player can mistake that seek for a restart and remove the queued copy.
 
 5. **Playing a row from the queue skips to it.** The rows above it are
    skipped and removed, as if you had pressed Next down to it. The rows

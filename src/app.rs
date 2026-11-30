@@ -241,7 +241,13 @@ impl RemoteOrigin {
 #[derive(PartialEq)]
 enum LocalSeekCommand {
     Seek,
-    Previous,
+    Previous { start_request: u64 },
+}
+
+impl LocalSeekCommand {
+    fn is_previous(&self) -> bool {
+        matches!(self, Self::Previous { .. })
+    }
 }
 
 /// One optimistically removed row. A cold decoder load can be superseded
@@ -286,6 +292,8 @@ struct AssumedContext {
     view_tracks: Arc<[String]>,
     /// The local track sequence at dispatch, until the new load starts.
     waiting_local_sequence: Option<u64>,
+    /// The requested list becomes an Autoplay source once its first track starts.
+    pending_autoplay_list: Option<Arc<[String]>>,
     /// Two unconfirmed starts can use identical transport URIs. A failure
     /// observed after both dispatches cannot uniquely identify either start.
     ambiguous_local_failure: bool,
@@ -294,23 +302,20 @@ struct AssumedContext {
     local_failure_seen: bool,
 }
 
-impl AssumedContext {
-    fn previous_view_track(&self) -> Option<&str> {
-        let current = self.track.as_deref()?;
-        let mut occurrences = self
-            .view_tracks
-            .iter()
-            .enumerate()
-            .filter(|(_, song)| song.as_str() == current);
-        let (index, _) = occurrences.next()?;
-        if occurrences.next().is_some() {
-            return None;
-        }
-        self.view_tracks
-            .get(index.checked_sub(1)?)
-            .map(String::as_str)
+/// The predecessor in a view is unambiguous only if the current row is unique.
+fn previous_view_track<'a>(tracks: &'a [String], current: &str) -> Option<&'a str> {
+    let mut occurrences = tracks
+        .iter()
+        .enumerate()
+        .filter(|(_, song)| song.as_str() == current);
+    let (index, _) = occurrences.next()?;
+    if occurrences.next().is_some() {
+        return None;
     }
+    tracks.get(index.checked_sub(1)?).map(String::as_str)
+}
 
+impl AssumedContext {
     fn remote_track_continues(
         &self,
         uri: &str,
@@ -898,7 +903,7 @@ pub struct App {
     /// A play request made while the local engine was still connecting; it
     /// starts the moment the engine reports ready.
     queued_play: Option<PlayRequest>,
-    /// Last list sent to local playback. Used for autoplay because librespot
+    /// Last list confirmed by local playback. Used for autoplay because librespot
     /// cannot continue a list without a context URI.
     local_list: Option<Arc<[String]>>,
     /// Activated receiver waiting to appear in Spotify's device list.
@@ -2409,6 +2414,7 @@ impl App {
             track: None,
             view_tracks: Arc::default(),
             waiting_local_sequence: None,
+            pending_autoplay_list: None,
             ambiguous_local_failure: false,
             local_failure_seen: false,
         });
@@ -2547,7 +2553,9 @@ impl App {
         }
         let ended_elsewhere = matches!(assumed.target, Target::Remote(_))
             && (track.is_none() || changed_device || (device.is_some() && !same_playback));
-        if ended_elsewhere || (same_playback && contradicts) {
+        if ended_elsewhere
+            || (same_playback && contradicts && assumed.waiting_local_sequence.is_none())
+        {
             if matches!(
                 assumed.remote_start,
                 RemoteStart::InFlight | RemoteStart::AwaitingReply
@@ -4370,6 +4378,7 @@ impl App {
         if let (Some(origin), Some(previous)) = (&mut self.assumed_context, previous) {
             origin.uri = previous.uri.clone().unwrap_or_default();
             self.local_list.clone_from(&previous.autoplay_list);
+            origin.pending_autoplay_list = None;
             origin.track = Some(previous.song.clone());
             origin.view_tracks = Arc::clone(&previous.view_tracks);
             origin.waiting_local_sequence = None;
@@ -4444,6 +4453,7 @@ impl App {
                 failed_load.is_none() && state.error.is_some() && self.local.error != state.error;
             local_load_started = started;
             if started {
+                self.local_list = origin.pending_autoplay_list.take();
                 // If the context started first, skips issued before that start
                 // no longer own a future queue row. A Next issued after it still can.
                 self.local_queue_skips
@@ -4460,12 +4470,12 @@ impl App {
                     !origin.local_failure_seen || origin.at.elapsed() < ASSUMED_CONTEXT_HOLD;
             }
         }
-        // The previous list can advance before the requested load starts.
-        // Its view or queue can confirm an advance even after the preview expires.
-        if self
+        // The old playback can move in either direction until the new load settles.
+        let pending_local_start = self
             .assumed_context
             .as_ref()
-            .is_some_and(|origin| origin.waiting_local_sequence.is_some())
+            .is_some_and(|origin| origin.waiting_local_sequence.is_some());
+        if pending_local_start
             && state.is_active()
             && !state.is_autoplaying()
             && (changed_song || state.track_sequence != self.local.track_sequence)
@@ -4487,6 +4497,14 @@ impl App {
                         && skip.start_request != self.play_origin_serial
                         && state.occurrence_watermark.unwrap_or(0) == skip.start_request
                 })
+                || (!state.shuffle
+                    && state.occurrence_watermark.is_some_and(|start_request| {
+                        start_request != self.play_origin_serial
+                            && self
+                                .local_seek_commands
+                                .contains(&LocalSeekCommand::Previous { start_request })
+                    })
+                    && previous_view_track(&previous.view_tracks, &previous.song) == Some(uri))
                 || follows_in_view(&previous.view_tracks, &previous.song, uri)
                 || self.queue.get().is_some_and(|queue| {
                     queue
@@ -4591,7 +4609,7 @@ impl App {
                 .assumed_context
                 .as_ref()
                 .is_some_and(|context| context.target == Target::Local)
-                && !holding_local_preview
+                && !pending_local_start
                 && self.queued_play.is_none()
             {
                 self.assumed_context = None;
@@ -4602,7 +4620,7 @@ impl App {
         }
         if state.is_autoplaying()
             && !self.local.is_autoplaying()
-            && !holding_local_preview
+            && !pending_local_start
             && self.queued_play.is_none()
             && self
                 .assumed_context
@@ -4611,7 +4629,7 @@ impl App {
         {
             self.assumed_context = None;
         }
-        if !holding_local_preview
+        if !pending_local_start
             && self.queued_play.is_none()
             && let Some(seed) = autoplay_seed(
                 self.local_list.as_deref(),
@@ -11622,15 +11640,15 @@ impl App {
             }
             Target::Local => {
                 self.queued_play = None;
-                if let Some(assumed) = &mut self.assumed_context {
-                    assumed.waiting_local_sequence = Some(self.local.track_sequence);
-                }
                 let mut load = local_load(&request, shuffle);
                 load.repeat = Some(self.local_repeat());
-                self.local_list = load
-                    .context_uri
-                    .is_none()
-                    .then(|| Arc::from(load.uris.clone()));
+                if let Some(assumed) = &mut self.assumed_context {
+                    assumed.waiting_local_sequence = Some(self.local.track_sequence);
+                    assumed.pending_autoplay_list = load
+                        .context_uri
+                        .is_none()
+                        .then(|| Arc::from(load.uris.clone()));
+                }
                 let shuffle_after = shuffle && load.shuffle.is_none() && !load.uris.is_empty();
                 self.backend.start_local(load, self.play_origin_serial);
                 if shuffle_after {
@@ -12099,7 +12117,10 @@ impl App {
     }
 
     fn settle_local_seek(&mut self, position_ms: u32) {
-        let previous = self.local_seek_commands.front() == Some(&LocalSeekCommand::Previous);
+        let previous = self
+            .local_seek_commands
+            .front()
+            .is_some_and(LocalSeekCommand::is_previous);
         if previous && position_ms != 0 {
             return;
         }
@@ -12107,7 +12128,8 @@ impl App {
         if previous
             && !self
                 .local_seek_commands
-                .contains(&LocalSeekCommand::Previous)
+                .iter()
+                .any(LocalSeekCommand::is_previous)
             && self.queue_start_pending == Some(Target::Local)
             && self.local_transfer_sequence.is_none()
         {
@@ -13773,7 +13795,9 @@ impl App {
                 match self.target() {
                     Target::Local => {
                         self.local_seek_commands
-                            .push_back(LocalSeekCommand::Previous);
+                            .push_back(LocalSeekCommand::Previous {
+                                start_request: self.play_origin_serial,
+                            });
                         self.backend.player(PlayerCommand::Previous);
                     }
                     Target::Remote(device_id) => {
@@ -13784,7 +13808,9 @@ impl App {
                                 now.position_ms <= RESTART_BEFORE_PREVIOUS
                                     && origin.track.as_deref() == Some(now.uri.as_str())
                             })
-                            && let Some(song) = origin.previous_view_track()
+                            && let Some(song) = origin.track.as_deref().and_then(|current| {
+                                previous_view_track(&origin.view_tracks, current)
+                            })
                         {
                             self.expect_track(song.to_owned(), 0);
                         }
@@ -18774,6 +18800,164 @@ mod tests {
                     .is_empty()
             );
         }
+    }
+
+    #[test]
+    fn a_delayed_previous_restores_only_the_matching_old_view_step() {
+        let (h, a, b, x) = (
+            "spotify:track:h",
+            "spotify:track:a",
+            "spotify:track:b",
+            "spotify:track:x",
+        );
+        let (p, q) = ("spotify:playlist:old", "spotify:album:new");
+        for (press_previous, reported, starts_new, expected) in [
+            (true, h, false, Some(p)),
+            (false, h, false, None),
+            (true, x, false, None),
+            (true, h, true, Some(q)),
+        ] {
+            let mut app = test_app("previous-before-replacement");
+            app.local_ready = true;
+            app.local.connected = true;
+            app.play_request_from(
+                PlayRequest::tracks(vec![h.into(), a.into()]),
+                false,
+                Some(p.into()),
+            );
+            let old = app.play_origin_serial;
+            report_local_song(&mut app, h, 1, old);
+            report_local_song(&mut app, a, 2, old);
+            if press_previous {
+                app.apply(Action::Previous, &egui::Context::default());
+            }
+            app.play_request_from(
+                PlayRequest::tracks(vec![if starts_new { h } else { b }.into()]),
+                false,
+                Some(q.into()),
+            );
+            let new = app.play_origin_serial;
+            report_local_song(&mut app, reported, 3, if starts_new { new } else { old });
+            if !starts_new {
+                app.local_start_rejected(new, "refused".into());
+            }
+            app.save_session();
+            app.flush_files();
+            let saved = SessionState::load(&app.dirs.session_file());
+            assert_eq!(saved.last_track.as_deref(), Some(reported));
+            assert_eq!(saved.last_context.as_deref(), expected);
+            assert_eq!(app.playing_context_uri().as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn an_old_stop_after_preview_expiry_leaves_the_replacement_to_settle() {
+        let (a, b) = ("spotify:track:a", "spotify:track:b");
+        let q = "spotify:album:replacement";
+        for rejected in [false, true] {
+            let mut app = test_app("late-start-after-old-stop");
+            app.local_ready = true;
+            app.local_device_id = Some("local".into());
+            app.local.connected = true;
+            app.play_request(
+                PlayRequest::context("spotify:playlist:old").starting_at_uri(a),
+                false,
+            );
+            let old = app.play_origin_serial;
+            report_local_song(&mut app, a, 1, old);
+            app.play_request_from(PlayRequest::tracks(vec![b.into()]), false, Some(q.into()));
+            let new = app.play_origin_serial;
+            app.handle_local(LocalState {
+                error: Some("output interrupted".into()),
+                ..app.local.clone()
+            });
+            age_playback_origin(&mut app);
+            report_playback_origin(
+                &mut app,
+                Some(playback_origin_state(
+                    "local",
+                    a,
+                    Some("spotify:playlist:old"),
+                    true,
+                )),
+            );
+            app.handle_local(LocalState {
+                playback: Playback::Stopped,
+                ..app.local.clone()
+            });
+            assert_eq!(app.playing_context_uri(), None);
+            report_playback_origin(&mut app, None);
+            if rejected {
+                app.local_start_rejected(new, "refused".into());
+            }
+            report_local_song(&mut app, b, 2, new);
+            let expected = (!rejected).then_some(q);
+            assert_eq!(app.playing_context_uri().as_deref(), expected);
+            app.save_session();
+            app.flush_files();
+            assert_eq!(
+                SessionState::load(&app.dirs.session_file())
+                    .last_context
+                    .as_deref(),
+                expected
+            );
+            app.handle_local(LocalState {
+                playback: Playback::Stopped,
+                ..app.local.clone()
+            });
+            assert_eq!(app.playing_context_uri(), None);
+        }
+    }
+
+    #[test]
+    fn only_a_confirmed_list_can_seed_autoplay_after_preview_expiry() {
+        let (a, b, d) = ("spotify:track:a", "spotify:track:b", "spotify:track:d");
+        let mut app = test_app("replacement-autoplay-after-expiry");
+        app.local_ready = true;
+        app.local.connected = true;
+        app.settings.autoplay = true;
+        let play_view = |app: &mut App, first: &str, last: &str, view: &str| {
+            app.play_request_from(
+                PlayRequest::tracks(vec![first.into(), last.into()]),
+                false,
+                Some(view.into()),
+            );
+        };
+        let finish_a = |app: &mut App, seq, request| {
+            report_local_song(app, a, seq, request);
+            let mut near_end = app.local.clone();
+            near_end.position_ms = 119_000;
+            near_end.track.as_mut().unwrap().duration_ms = 120_000;
+            app.handle_local(near_end);
+        };
+        play_view(&mut app, a, d, "spotify:playlist:old");
+        let old = app.play_origin_serial;
+        finish_a(&mut app, 1, old);
+        play_view(&mut app, b, a, "spotify:album:new");
+        let replacement = app.play_origin_serial;
+        app.handle_local(LocalState {
+            error: Some("output interrupted".into()),
+            ..app.local.clone()
+        });
+        age_playback_origin(&mut app);
+        app.backend.take_player_commands();
+        app.handle_local(LocalState {
+            playback: Playback::Stopped,
+            ..app.local.clone()
+        });
+        assert!(
+            app.backend.take_player_commands().is_empty(),
+            "the pending list never played A"
+        );
+        assert_eq!(app.play_origin_serial, replacement);
+        report_local_song(&mut app, b, 2, replacement);
+        finish_a(&mut app, 3, replacement);
+        app.handle_local(LocalState {
+            playback: Playback::Stopped,
+            ..app.local.clone()
+        });
+        assert!(matches!(app.backend.take_player_commands().as_slice(),
+            [PlayerCommand::Load(spec)] if spec.autoplay && spec.context_uri.as_deref() == Some(a)));
     }
 
     #[test]

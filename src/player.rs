@@ -181,6 +181,15 @@ pub struct NativeLoad {
     pub loading_uri: Option<Arc<str>>,
 }
 
+/// How Connect handles the item failure on this snapshot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LoadFailureEffect {
+    #[default]
+    Stop,
+    SkipUnavailable,
+    PreloadUnavailable,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LocalState {
     pub native_load: Option<NativeLoad>,
@@ -206,6 +215,8 @@ pub struct LocalState {
     pub error: Option<String>,
     /// Present only on the snapshot reporting a failed track load.
     pub failed_load_uri: Option<String>,
+    /// Applies only to the event that supplied `failed_load_uri`.
+    pub failure_effect: LoadFailureEffect,
     /// Latest Spotifast start enqueued on Spirc. Spirc does not return its native load ID.
     pub submitted_start: Option<u64>,
     /// Latest submission observed when reading the failed request's ID-change event.
@@ -1182,7 +1193,7 @@ async fn run_events(
     }
 }
 
-fn event_snapshot(
+pub(crate) fn event_snapshot(
     state: &mut LocalState,
     event: PlayerEvent,
     request_boundary: Option<u64>,
@@ -1195,8 +1206,25 @@ fn event_snapshot(
         | PlayerEvent::AudioKeyUnavailable { track_id, .. } => Some(track_id.to_uri()),
         _ => None,
     };
+    // A failed speculative preload also emits Unavailable with the playing
+    // request's ID. Only the decoder currently loading this URI can advance it.
+    let failure_effect = match &event {
+        PlayerEvent::Unavailable {
+            play_request_id, ..
+        } if state.loading
+            && state.native_load.as_ref().is_some_and(|load| {
+                load.id == *play_request_id
+                    && load.loading_uri.as_deref() == failed_load_uri.as_deref()
+            }) =>
+        {
+            LoadFailureEffect::SkipUnavailable
+        }
+        PlayerEvent::Unavailable { .. } => LoadFailureEffect::PreloadUnavailable,
+        _ => LoadFailureEffect::Stop,
+    };
     (apply_event(state, event) || failed_load_uri.is_some()).then(|| LocalState {
         failure_watermark: failed_load_uri.as_ref().and(request_boundary),
+        failure_effect,
         failed_load_uri,
         ..state.clone()
     })
@@ -2111,6 +2139,15 @@ mod tests {
                 event_snapshot(&mut state, failed, Some(17)).expect("a load failure is published");
             assert_eq!(snapshot.failed_load_uri, Some(uri().to_uri()));
             assert_eq!(snapshot.failure_watermark, Some(17));
+            assert_eq!(
+                snapshot.failure_effect,
+                if failure == 4 {
+                    LoadFailureEffect::SkipUnavailable
+                } else {
+                    LoadFailureEffect::Stop
+                }
+            );
+            assert_eq!(state.failure_effect, LoadFailureEffect::Stop);
             assert!(
                 state.failed_load_uri.is_none(),
                 "later snapshots must not repeat the failure"

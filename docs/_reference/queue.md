@@ -27,6 +27,9 @@ the requested selection. Autoplay can use the new list once it starts.
 When a collection does not specify a first song and a load fails, the
 preview lasts at most eight seconds from the start request. The player can
 still skip an unavailable item and continue the collection.
+If the first song of a filtered list is unavailable on this computer, the
+collection link returns when the next playable song starts. With Autoplay on,
+the last playable song can then start recommendations.
 On another device, the link follows the same song or a known next song from
 the view or queue, including consecutive queued copies and the song that
 follows them. Starting an unrelated song on that device clears the link
@@ -139,6 +142,8 @@ not consume a queue row or restore an older queue saved on this computer.
    the current song also leaves the next queued song in place until it plays.
    If you seek to the beginning and **Previous** returns to a song in your
    history, any copy of that song you queued separately stays in place.
+   With Shuffle off, **Playing from** can follow a backward step from a
+   repeated song when every copy has the same preceding song.
    If another Connect client seeks to zero at the same time, the built-in
    player can mistake that seek for a restart and remove the queued copy.
 

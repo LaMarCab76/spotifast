@@ -207,6 +207,10 @@ restart even if Spotify's next read still reports the old state. This cache
 contains metadata, not offline audio, and can be deleted without signing out.
 Signing out deletes it.
 
+The saved resume point includes the last known playback device. If the same
+song moves to another receiver, Spotifast uses the collection that receiver
+reports. A playback update without a device ID keeps the last known receiver.
+
 Device-picker choices are kept in `session.json` as the last 32 selected
 preference keys and their Spotify account ID. Signed-in outputs use device IDs;
 waiting Cast receivers use an opaque hash of their transfer ID, address and port

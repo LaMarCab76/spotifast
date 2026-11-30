@@ -12,8 +12,40 @@ album is playing. Your songs always play first.
 Above both, **Playing from** names where the playing song came from: the
 playlist, album, artist, or podcast, which opens when clicked, Liked
 Songs, or a radio named after the song, playlist, album, or artist it is
-based on, which opens the radio's page. The line shows only while a song is
-playing from somewhere Spotify reports.
+based on, which opens the radio's page. Spotifast also remembers the
+collection when you start from a sorted or filtered view. The origin stays
+visible through pause and resume and while the same collection continues,
+even if a playback update omits the collection.
+If this computer cannot start a new selection, the queue returns to the
+collection of the song still playing. If that song finishes a filtered list,
+Autoplay can still use it to start recommendations. If nothing is playing,
+the link clears. If the old list advances while the replacement is pending,
+its next playable song keeps the old collection even after the preview expires.
+The player accounts for songs that became unavailable after the list started.
+A confirmed step back with **Previous** can also restore the old collection.
+If the old song stops before the new selection starts, the player waits for
+the requested selection. Autoplay can use the new list once it starts.
+When a collection does not specify a first song and a load fails, the
+preview lasts at most eight seconds from the start request. The player can
+still skip an unavailable item and continue the collection.
+If the first song of a filtered list is unavailable on this computer, the
+collection link returns when the next playable song starts. With Autoplay on,
+the last playable song can then start recommendations. Songs already known
+to be unavailable in this Connect session are skipped too. If a later song
+fails to preload, Autoplay follows the last song the list could play.
+A manually queued copy that plays first leaves **Playing next** immediately,
+including when the view contains another copy of that song. If a manual
+row ahead of it was unavailable, the saved queue also reflects the copies
+Connect removed, so resuming preserves the remaining rows. Clearing the queue
+and adding the same song again creates a new entry. A delayed failure or
+playback report for the old copy leaves the new entry in place.
+On another device, the link follows the same song or a known next song from
+the view or queue, including consecutive queued copies and the song that
+follows them. Starting an unrelated song on that device clears the link
+unless Spotify reports where the new song came from.
+If a request to play the same song on its own loses its response and Spotify
+reports no collection, the queue hides the collection link. A later report
+that identifies the collection restores it.
 
 These are the rules the app follows. The queue tests in `src/app.rs`
 check every one of them.
@@ -113,16 +145,27 @@ not consume a queue row or restore an older queue saved on this computer.
    clicked its queue row, or another device skipped to it. Only that
    occurrence leaves: another copy you queued remains until its own turn.
 
-4. **Next removes the top row right away.** The app doesn't wait for
-   Spotify to confirm it.
+4. **Next removes the top row right away.** If you start an album on this
+   computer before the player confirms the skip, any other copies you
+   queued stay in place until they play. A press of **Previous** that restarts
+   the current song also leaves the next queued song in place until it plays.
+   If you seek to the beginning and **Previous** returns to a song in your
+   history, any copy of that song you queued separately stays in place.
+   With Shuffle off, **Playing from** can follow a backward step from a
+   repeated song when every copy has the same preceding song.
+   If another Connect client seeks to zero at the same time, the built-in
+   player can mistake that seek for a restart and remove the queued copy.
 
 5. **Playing a row from the queue skips to it.** The rows above it are
    skipped and removed, as if you had pressed Next down to it. The rows
-   below it stay, and the playlist keeps going afterwards.
+   below it stay, including further copies of the selected song, even when
+   an earlier copy was still loading. The playlist keeps going afterwards.
 
 6. **Starting a playlist or album keeps your songs.** The rows underneath
    change to the new collection; your songs stay under **Playing next**
-   and play before the collection continues. If you queue an album and then
+   and play before the collection continues. Starting a playable song from
+   the collection keeps that manual order, even if a queued song later
+   fails to preload. If you queue an album and then
    start it from the Library, its first song plays now and the separately
    queued album still follows. **Clear queue** removes those manual copies
    while keeping the playing album's remaining songs.
@@ -141,6 +184,12 @@ not consume a queue row or restore an older queue saved on this computer.
    resume the last song, it restores your queued songs and playlist position,
    and the playlist carries on after that song, even when it was paused or
    playing from a sorted view when you closed the app.
+   If you close Spotifast while a song is still starting, it saves the last
+   song, collection and receiver that playback confirmed. When you replay the
+   same song from a different collection on this computer, the saved link
+   changes once the player starts the new occurrence. A replacement that is
+   still loading keeps the previous song's position available for resume. An
+   audio output error during that load also preserves the confirmed collection.
 
    A song the playlist no longer holds, such as a recommendation that followed
    its end, plays on its own at its saved position, followed by your queued

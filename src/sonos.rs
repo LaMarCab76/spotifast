@@ -158,7 +158,7 @@ pub fn command_body(
     repeat: &str,
 ) -> Option<Value> {
     let command = match action {
-        RemoteAction::Play => match play {
+        RemoteAction::Play | RemoteAction::Start { .. } => match play {
             None => json!({ "endpoint": "resume" }),
             Some(request) => play_command(request),
         },

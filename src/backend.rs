@@ -27,7 +27,7 @@ use crate::images::{ArtLoader, art_palette};
 use crate::model::{PlaylistCache, TopPeriod};
 use crate::paths::AppDirs;
 use crate::player::{
-    Engine, EngineConfig, EngineEvent, Heard, KeptPlayer, LocalState, PlaybackResume, PlayerCommand,
+    Engine, EngineConfig, EngineEvent, Heard, KeptPlayer, LocalState, PlayerCommand, RecoveryPoint,
 };
 use crate::session_reads;
 use crate::settings::ProxyConfig;
@@ -132,6 +132,10 @@ pub enum SignInProblem {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RemoteAction {
     Play,
+    /// Start a new playback selection. Echo its serial on either transport.
+    Start {
+        request: u64,
+    },
     Pause,
     Next,
     Previous,
@@ -379,6 +383,7 @@ pub enum ApiRequest {
     /// Shuffle on, then start the context, one after the other: sent as two
     /// independent requests they race, and shuffle sometimes lost.
     ShufflePlay {
+        request: u64,
         device_id: Option<String>,
         play: PlayRequest,
     },
@@ -776,7 +781,10 @@ pub enum Command {
         request: u64,
         config: ProxyConfig,
     },
-    Player(PlayerCommand),
+    Player {
+        command: PlayerCommand,
+        request: Option<u64>,
+    },
     Api(ApiRequest),
     ApiFinished {
         generation: u64,
@@ -1070,6 +1078,10 @@ pub enum Event {
         color: [u8; 3],
         /// The cover's colours, the accent first, for the visualizer.
         palette: Vec<[u8; 3]>,
+    },
+    LocalStartRejected {
+        request: u64,
+        message: String,
     },
     Error(String),
     /// GitHub answered an update check, or the request failed.
@@ -1436,7 +1448,7 @@ impl Backend {
         if matches!(
             request,
             ApiRequest::Remote {
-                action: RemoteAction::Play,
+                action: RemoteAction::Play | RemoteAction::Start { .. },
                 ..
             } | ApiRequest::ShufflePlay { .. }
         ) {
@@ -1646,13 +1658,21 @@ impl Backend {
     }
 
     pub fn player(&self, command: PlayerCommand) {
+        self.player_command(command, None);
+    }
+
+    pub fn start_local(&self, load: crate::player::LoadSpec, request: u64) {
+        self.player_command(PlayerCommand::Load(load), Some(request));
+    }
+
+    fn player_command(&self, command: PlayerCommand, request: Option<u64>) {
         #[cfg(test)]
         self.player_commands.lock().unwrap().push(command.clone());
         #[cfg(test)]
         if let PlayerCommand::AddToQueue(uri) = &command {
             self.queued_tracks.lock().unwrap().push(uri.clone());
         }
-        self.send(Command::Player(command));
+        self.send(Command::Player { command, request });
     }
 
     /// Whether the system says the internet can be reached. Without it the
@@ -1932,9 +1952,9 @@ struct Worker {
     reconnects: Vec<Instant>,
     /// What the engine was playing when it went down, to load again once
     /// the next one is up.
-    resume: Option<PlaybackResume>,
+    resume: Option<RecoveryPoint>,
     /// A pickup in flight: the load to repeat and how often it was tried.
-    resume_verify: Option<(PlaybackResume, u8)>,
+    resume_verify: Option<(RecoveryPoint, u8)>,
     /// The player of an engine whose session dropped, still playing what it
     /// had fetched, for the next engine to carry on with (#268).
     kept_player: Option<KeptPlayer>,
@@ -2461,9 +2481,16 @@ impl Worker {
                     self.resume_engine();
                 }
                 Command::ApplyProxy { request, config } => self.change_proxy(request, config, None),
-                Command::Player(command) => {
-                    if matches!(&command, PlayerCommand::Load(_)) {
+                Command::Player { command, request } => {
+                    let failure = |message| match request {
+                        Some(request) => Event::LocalStartRejected { request, message },
+                        None => Event::Error(message),
+                    };
+                    // A delayed restore must not reapply the old session's
+                    // queue or availability after the user picked a new source.
+                    if matches!(&command, PlayerCommand::Load(_) | PlayerCommand::Transfer) {
                         self.resume = None;
+                        self.resume_verify = None;
                     }
                     match &self.engine {
                         // Until the new session picks the song up, it has
@@ -2473,8 +2500,8 @@ impl Worker {
                                 && engine.carrying()
                                 && engine.keep_player().toggle() => {}
                         Some(engine) => {
-                            if let Err(error) = engine.command(command) {
-                                self.emit(Event::Error(format!("Playback error: {error}")));
+                            if let Err(error) = engine.command_with_origin(command, request) {
+                                self.emit(failure(format!("Playback error: {error}")));
                             }
                         }
                         // While the session reconnects, the song it left
@@ -2486,7 +2513,7 @@ impl Worker {
                                 // Something else chosen: the old song stops.
                                 self.stop_kept_player();
                             }
-                            self.emit(Event::Error(
+                            self.emit(failure(
                                 "Local playback isn't set up on this computer yet".into(),
                             ))
                         }
@@ -3814,7 +3841,7 @@ impl Worker {
         self.playlist_header_lookup.requeue_active_for_new_engine();
         self.carry_volume();
         if let Some(engine) = self.engine.take() {
-            self.resume = engine.resume_point();
+            self.resume = engine.recovery_point();
             engine.shutdown();
         }
     }
@@ -3831,7 +3858,7 @@ impl Worker {
             // A replacement that dropped before picking the song up has no
             // playback of its own to give: the first pickup stands.
             if !engine.carrying() || self.resume.is_none() {
-                self.resume = engine.resume_point();
+                self.resume = engine.recovery_point();
             }
             self.kept_player = Some(engine.keep_player());
         }
@@ -4380,7 +4407,7 @@ impl Worker {
             "restoring playback on the new session (try {})",
             attempts + 1
         );
-        if let Err(error) = engine.resume(spec.clone()) {
+        if let Err(error) = engine.recover(spec.clone()) {
             log::warn!("unable to pick playback up again: {error}");
         }
         self.resume_verify = Some((spec, attempts + 1));
@@ -6109,7 +6136,9 @@ async fn handle(
         } => {
             let device = device_id.as_deref();
             let result = match action {
-                RemoteAction::Play => routed!(play(device, play.as_ref())),
+                RemoteAction::Play | RemoteAction::Start { .. } => {
+                    routed!(play(device, play.as_ref()))
+                }
                 RemoteAction::Pause => routed!(pause(device)),
                 RemoteAction::Next => routed!(next(device)),
                 RemoteAction::Previous => routed!(previous(device)),
@@ -6120,14 +6149,18 @@ async fn handle(
             };
             ApiResponse::Remote { action, result }
         }
-        ApiRequest::ShufflePlay { device_id, play } => {
+        ApiRequest::ShufflePlay {
+            device_id,
+            play,
+            request,
+        } => {
             let device = device_id.as_deref();
             let result = match routed!(set_shuffle(true, device)) {
                 Ok(()) => routed!(play(device, Some(&play))),
                 Err(error) => Err(error),
             };
             ApiResponse::Remote {
-                action: RemoteAction::Play,
+                action: RemoteAction::Start { request },
                 result,
             }
         }
@@ -6246,7 +6279,11 @@ async fn over_connect(
                 result,
             }
         }
-        ApiRequest::ShufflePlay { device_id, play } => {
+        ApiRequest::ShufflePlay {
+            device_id,
+            play,
+            request,
+        } => {
             let to = connect.restricted_target(device_id.as_deref())?;
             let shuffle = crate::sonos::command_body(RemoteAction::Shuffle, None, 0, true, "")?;
             let start = crate::sonos::command_body(RemoteAction::Play, Some(play), 0, false, "")?;
@@ -6256,7 +6293,7 @@ async fn over_connect(
             })
             .await;
             ApiResponse::Remote {
-                action: RemoteAction::Play,
+                action: RemoteAction::Start { request: *request },
                 result,
             }
         }
@@ -10303,7 +10340,8 @@ mod tests {
         let _entered = runtime.enter();
         super::authorization_tests::verify(&mut worker, ApiSource::Shared, "alice");
         worker.network_reachable = false;
-        worker.resume = Some(PlaybackResume::Track(crate::player::LoadSpec::default()));
+        worker.resume =
+            Some(crate::player::PlaybackResume::Track(crate::player::LoadSpec::default()).into());
         worker.reconnect_engine();
         assert!(worker.resume.is_some());
         assert!(worker.waiting_for_network);
@@ -10323,7 +10361,8 @@ mod tests {
         worker.playback_grant = Some(Credentials::with_password("alice", "grant"));
         worker.network_reachable = false;
         worker.waiting_for_network = true;
-        worker.resume = Some(PlaybackResume::Track(crate::player::LoadSpec::default()));
+        worker.resume =
+            Some(crate::player::PlaybackResume::Track(crate::player::LoadSpec::default()).into());
 
         let (commands, receiver) = mpsc::unbounded_channel();
         commands.send(Command::NetworkStatus(true)).unwrap();
@@ -10345,7 +10384,8 @@ mod tests {
         let _entered = runtime.enter();
         super::authorization_tests::verify(&mut worker, ApiSource::Shared, "alice");
         worker.engine_attempt = 2;
-        worker.resume = Some(PlaybackResume::Track(crate::player::LoadSpec::default()));
+        worker.resume =
+            Some(crate::player::PlaybackResume::Track(crate::player::LoadSpec::default()).into());
         let session_generation = worker.album_type_lookup.session_generation;
 
         worker.on_engine_connected(session_generation, None, Some("stale failure".into()), 1);
@@ -10360,22 +10400,29 @@ mod tests {
 
     #[test]
     fn test_user_stop_clears_waiting_resume() {
-        let (runtime, mut worker, _events) = super::authorization_tests::worker("user-load-clears");
+        let (runtime, mut worker, events) = super::authorization_tests::worker("user-load-clears");
         let _entered = runtime.enter();
         super::authorization_tests::verify(&mut worker, ApiSource::Shared, "alice");
         worker.waiting_for_network = true;
-        worker.resume = Some(PlaybackResume::Track(crate::player::LoadSpec::default()));
+        worker.resume =
+            Some(crate::player::PlaybackResume::Track(crate::player::LoadSpec::default()).into());
 
         let (commands, receiver) = mpsc::unbounded_channel();
         commands
-            .send(Command::Player(PlayerCommand::Load(
-                crate::player::LoadSpec::default(),
-            )))
+            .send(Command::Player {
+                command: PlayerCommand::Load(crate::player::LoadSpec::default()),
+                request: Some(42),
+            })
             .unwrap();
         commands.send(Command::Shutdown).unwrap();
         runtime.block_on(worker.run(receiver));
 
         assert!(worker.resume.is_none());
+        assert!(
+            events
+                .try_iter()
+                .any(|event| matches!(event, Event::LocalStartRejected { request: 42, .. }))
+        );
         assert!(worker.waiting_for_network);
     }
 
@@ -10386,7 +10433,8 @@ mod tests {
         super::authorization_tests::verify(&mut worker, ApiSource::Shared, "alice");
         worker.network_reachable = false;
         worker.engine_attempt = 1;
-        worker.resume = Some(PlaybackResume::Track(crate::player::LoadSpec::default()));
+        worker.resume =
+            Some(crate::player::PlaybackResume::Track(crate::player::LoadSpec::default()).into());
         let session_generation = worker.album_type_lookup.session_generation;
 
         worker.on_engine_connected(session_generation, None, Some("timed out".into()), 1);
@@ -10515,7 +10563,8 @@ mod tests {
 
         worker.playback_grant = Some(Credentials::with_password("alice", "grant"));
         worker.network_reachable = false;
-        worker.resume = Some(PlaybackResume::Track(crate::player::LoadSpec::default()));
+        worker.resume =
+            Some(crate::player::PlaybackResume::Track(crate::player::LoadSpec::default()).into());
 
         worker.resume_engine();
 
@@ -10563,7 +10612,8 @@ mod tests {
 
         worker.playback_grant = Some(Credentials::with_password("alice", "grant"));
         worker.engine_attempt = 1;
-        worker.resume = Some(PlaybackResume::Track(crate::player::LoadSpec::default()));
+        worker.resume =
+            Some(crate::player::PlaybackResume::Track(crate::player::LoadSpec::default()).into());
         let session_generation = worker.album_type_lookup.session_generation;
 
         // Connection was in flight when outage occurred
@@ -10611,7 +10661,8 @@ mod tests {
 
         worker.playback_grant = Some(Credentials::with_password("alice", "grant"));
         worker.engine_attempt = 1;
-        worker.resume = Some(PlaybackResume::Track(crate::player::LoadSpec::default()));
+        worker.resume =
+            Some(crate::player::PlaybackResume::Track(crate::player::LoadSpec::default()).into());
         let session_generation = worker.album_type_lookup.session_generation;
 
         // Waiting for network flagged from an outage

@@ -20,7 +20,8 @@ If this computer cannot start a new selection, the queue returns to the
 collection of the song still playing. If that song finishes a filtered list,
 Autoplay can still use it to start recommendations. If nothing is playing,
 the link clears. If the old list advances while the replacement is pending,
-its next song keeps the old collection even after the preview expires.
+its next playable song keeps the old collection even after the preview expires.
+The player accounts for songs that became unavailable after the list started.
 A confirmed step back with **Previous** can also restore the old collection.
 If the old song stops before the new selection starts, the player waits for
 the requested selection. Autoplay can use the new list once it starts.
@@ -33,7 +34,9 @@ the last playable song can then start recommendations. Songs already known
 to be unavailable in this Connect session are skipped too. If a later song
 fails to preload, Autoplay follows the last song the list could play.
 A manually queued copy that plays first leaves **Playing next** immediately,
-including when the view contains another copy of that song.
+including when the view contains another copy of that song. If a manual
+row ahead of it was unavailable, the saved queue also reflects the copies
+Connect removed, so resuming preserves the remaining rows.
 On another device, the link follows the same song or a known next song from
 the view or queue, including consecutive queued copies and the song that
 follows them. Starting an unrelated song on that device clears the link

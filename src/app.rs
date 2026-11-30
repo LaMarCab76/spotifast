@@ -270,10 +270,41 @@ struct ConfirmedLocalOrigin {
     autoplay_list: Option<LocalPlaybackList>,
 }
 
-fn follows_in_view(tracks: &[String], previous: &str, uri: &str) -> bool {
+impl ConfirmedLocalOrigin {
+    /// Keep the playing occurrence as an anchor even if a later copy failed.
+    fn playable_rows(&self) -> impl Iterator<Item = &String> + Clone {
+        self.view_tracks.iter().filter(|row| {
+            row.as_str() == self.song
+                || self
+                    .autoplay_list
+                    .as_ref()
+                    .is_none_or(|list| !list.unavailable.contains(*row))
+        })
+    }
+
+    fn view_continues(&self, uri: &str, previous_requested: bool) -> bool {
+        if self
+            .autoplay_list
+            .as_ref()
+            .is_some_and(|list| list.unavailable.contains(uri))
+        {
+            return false;
+        }
+        follows_in_view(self.playable_rows(), &self.song, uri)
+            || (previous_requested
+                && previous_view_track(self.playable_rows(), &self.song) == Some(uri))
+    }
+}
+
+fn follows_in_view<'a>(
+    tracks: impl Iterator<Item = &'a String> + Clone,
+    previous: &str,
+    uri: &str,
+) -> bool {
     tracks
-        .windows(2)
-        .any(|pair| pair[0] == previous && pair[1] == uri)
+        .clone()
+        .zip(tracks.skip(1))
+        .any(|(from, to)| from == previous && to == uri)
 }
 
 /// The submitted order and the availability evidence for this playback.
@@ -401,16 +432,23 @@ struct AssumedContext {
 }
 
 /// Every possible occurrence must have the same preceding song.
-fn previous_view_track<'a>(tracks: &'a [String], current: &str) -> Option<&'a str> {
-    if tracks.first()?.as_str() == current {
-        return None;
+fn previous_view_track<'a>(
+    tracks: impl Iterator<Item = &'a String>,
+    current: &str,
+) -> Option<&'a str> {
+    let mut previous = None;
+    let mut common = None;
+    for row in tracks {
+        if row == current {
+            let candidate = previous?;
+            if common.is_some_and(|known| known != candidate) {
+                return None;
+            }
+            common = Some(candidate);
+        }
+        previous = Some(row.as_str());
     }
-    let mut predecessors = tracks
-        .windows(2)
-        .filter(|pair| pair[1] == current)
-        .map(|pair| pair[0].as_str());
-    let first = predecessors.next()?;
-    predecessors.all(|uri| uri == first).then_some(first)
+    common
 }
 
 impl AssumedContext {
@@ -439,7 +477,7 @@ impl AssumedContext {
             return false;
         };
         previous == uri
-            || follows_in_view(&self.view_tracks, previous, uri)
+            || follows_in_view(self.view_tracks.iter(), previous, uri)
             || queue.is_some_and(|queue| {
                 queue
                     .currently_playing
@@ -4493,7 +4531,7 @@ impl App {
             self.local_list.clone_from(&previous.autoplay_list);
             origin.pending_local_list = None;
             origin.track = Some(previous.song.clone());
-            origin.view_tracks = Arc::clone(&previous.view_tracks);
+            origin.view_tracks = previous.playable_rows().cloned().collect();
             origin.waiting_local_sequence = None;
             origin.ambiguous_local_failure = false;
             origin.local_failure_seen = false;
@@ -4515,6 +4553,7 @@ impl App {
         {
             self.observe_local_queue_load(load, state.shuffle);
         }
+        let removed_manual_copies = std::mem::take(&mut state.removed_manual_copies);
         let failed_load = state.failed_load_uri.take();
         let failure_effect = std::mem::take(&mut state.failure_effect);
         if self
@@ -4536,6 +4575,14 @@ impl App {
             && let Some(failed) = failed_load.as_deref()
             && failure_effect != LoadFailureEffect::Stop
         {
+            if removed_manual_copies > 0 && self.target() == Target::Local {
+                for _ in 0..removed_manual_copies {
+                    let Some(index) = self.manual_queue.iter().position(|row| row == failed) else {
+                        break;
+                    };
+                    self.remove_visible_manual_queue_row(index);
+                }
+            }
             // Each list owns its evidence. A replacement can fail while the
             // decoder still displays the confirmed song from the old list.
             if let Some(list) = &mut self.local_list
@@ -4682,15 +4729,16 @@ impl App {
                         && skip.start_request != self.play_origin_serial
                         && state.occurrence_watermark.unwrap_or(0) == skip.start_request
                 })
-                || (!state.shuffle
-                    && state.occurrence_watermark.is_some_and(|start_request| {
-                        start_request != self.play_origin_serial
-                            && self
-                                .local_seek_commands
-                                .contains(&LocalSeekCommand::Previous { start_request })
-                    })
-                    && previous_view_track(&previous.view_tracks, &previous.song) == Some(uri))
-                || follows_in_view(&previous.view_tracks, &previous.song, uri)
+                || previous.view_continues(
+                    uri,
+                    !state.shuffle
+                        && state.occurrence_watermark.is_some_and(|start_request| {
+                            start_request != self.play_origin_serial
+                                && self
+                                    .local_seek_commands
+                                    .contains(&LocalSeekCommand::Previous { start_request })
+                        }),
+                )
                 || self.queue.get().is_some_and(|queue| {
                     queue
                         .currently_playing
@@ -5202,25 +5250,37 @@ impl App {
         // without consuming that queued copy. Explicit skips have already
         // consumed their rows; only an unrequested advance consumes one here.
         if !queue_already_updated && !repeating {
-            self.consume_manual_queue_head(&now.uri);
-        }
-        if !queue_already_updated
-            && !repeating
-            && let Loadable::Loaded(queue) = &mut self.queue
-        {
-            let accounted = queue
-                .currently_playing
-                .as_ref()
-                .is_some_and(|item| item.uri() == now.uri)
-                && !(same_uri && new_occurrence);
-            if !accounted
-                && queue
-                    .queue
-                    .first()
+            let from_manual = now.local && self.local.queued_after_unavailable;
+            if let Loadable::Loaded(queue) = &mut self.queue {
+                let accounted = queue
+                    .currently_playing
+                    .as_ref()
                     .is_some_and(|item| item.uri() == now.uri)
-            {
-                let item = queue.queue.remove(0);
-                queue.currently_playing = Some(item);
+                    && !(same_uri && new_occurrence);
+                if !accounted {
+                    let index = if from_manual {
+                        let len = Self::end_of_queued_rows(&queue.queue, &self.manual_queue);
+                        queue.queue[..len]
+                            .iter()
+                            .position(|item| item.uri() == now.uri)
+                    } else {
+                        queue
+                            .queue
+                            .first()
+                            .filter(|item| item.uri() == now.uri)
+                            .map(|_| 0)
+                    };
+                    if let Some(index) = index {
+                        queue.currently_playing = Some(queue.queue.remove(index));
+                    }
+                }
+            }
+            if from_manual {
+                if let Some(index) = self.manual_queue.iter().position(|row| *row == now.uri) {
+                    self.remove_manual_queue_row(index);
+                }
+            } else {
+                self.consume_manual_queue_head(&now.uri);
             }
         }
         self.last_now_playing_uri = Some(now.uri.clone());
@@ -9369,7 +9429,11 @@ impl App {
                                 && item_uri.zip(previous_uri.as_deref()).is_some_and(
                                     |(item, previous)| {
                                         item == previous
-                                            || follows_in_view(&origin.view_tracks, previous, item)
+                                            || follows_in_view(
+                                                origin.view_tracks.iter(),
+                                                previous,
+                                                item,
+                                            )
                                             || origin.follows_queue(previous, item)
                                     },
                                 )
@@ -12984,27 +13048,32 @@ impl App {
             .collect();
         indexes.sort_unstable();
         for index in indexes.into_iter().rev() {
-            let Some(uri) = self.manual_queue.get(index) else {
-                continue;
-            };
-            let occurrence = self.manual_queue[..index]
-                .iter()
-                .filter(|other| *other == uri)
-                .count();
-            if let Loadable::Loaded(queue) = &mut self.queue {
-                let queued_len = Self::end_of_queued_rows(&queue.queue, &self.manual_queue);
-                if let Some(row) = queue.queue[..queued_len]
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, item)| item.uri() == uri)
-                    .nth(occurrence)
-                    .map(|(row, _)| row)
-                {
-                    queue.queue.remove(row);
-                }
-            }
-            self.remove_manual_queue_row(index);
+            self.remove_visible_manual_queue_row(index);
         }
+    }
+
+    /// Remove the matching occurrence from the visible manual section and from the saved queue.
+    fn remove_visible_manual_queue_row(&mut self, index: usize) {
+        let Some(uri) = self.manual_queue.get(index) else {
+            return;
+        };
+        let occurrence = self.manual_queue[..index]
+            .iter()
+            .filter(|other| *other == uri)
+            .count();
+        if let Loadable::Loaded(queue) = &mut self.queue {
+            let queued_len = Self::end_of_queued_rows(&queue.queue, &self.manual_queue);
+            if let Some(row) = queue.queue[..queued_len]
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| item.uri() == uri)
+                .nth(occurrence)
+                .map(|(row, _)| row)
+            {
+                queue.queue.remove(row);
+            }
+        }
+        self.remove_manual_queue_row(index);
     }
 
     /// Puts the first `queued_len` rows on show, the Playing next section,
@@ -13995,7 +14064,7 @@ impl App {
                                     && origin.track.as_deref() == Some(now.uri.as_str())
                             })
                             && let Some(song) = origin.track.as_deref().and_then(|current| {
-                                previous_view_track(&origin.view_tracks, current)
+                                previous_view_track(origin.view_tracks.iter(), current)
                             })
                         {
                             self.expect_track(song.to_owned(), 0);
@@ -20122,8 +20191,15 @@ mod tests {
             // TrackChanged for the view's B. Locally both cases show one manual B.
             app.manual_queue = vec![LIST_B.into()];
             let start = start_recovery_list(&mut app);
-            for state in
-                crate::player::replay_unavailable_start(start, LIST_A, LIST_B, queued_first).await
+            for state in crate::player::replay_unavailable_start(
+                start,
+                LIST_A,
+                LIST_B,
+                if queued_first { &[LIST_B] } else { &[] },
+                &[],
+                if queued_first { &[] } else { &[LIST_B] },
+            )
+            .await
             {
                 app.handle_local(state);
             }
@@ -20133,6 +20209,124 @@ mod tests {
             assert_eq!(saved.last_context.as_deref(), Some(FILTERED_VIEW));
             let expected: &[&str] = if queued_first { &[] } else { &[LIST_B] };
             assert_eq!(saved.last_added_queue, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_manual_row_leaves_before_the_queued_successor_is_saved() {
+        const X: &str = "spotify:track:000000000000000000000X";
+        for (native, local, expected) in [
+            (&[X, LIST_B][..], &[X, LIST_B][..], &[][..]),
+            (
+                &[X, X, LIST_B, LIST_B],
+                &[X, X, LIST_B, LIST_B],
+                &[LIST_B][..],
+            ),
+            (&[X], &[X, LIST_B], &[LIST_B][..]),
+            // A local optimistic row ahead of the proven B is still pending.
+            (&[X, LIST_B], &[X, LIST_C, LIST_B], &[LIST_C][..]),
+            // A later addition of the failed URI is a separate row.
+            (&[X, LIST_B], &[X, LIST_B, X], &[X][..]),
+        ] {
+            let mut app = test_app("unavailable-before-manual-copy");
+            app.local_ready = true;
+            app.local.connected = true;
+            let start = start_recovery_list(&mut app);
+            app.manual_queue = local.iter().map(|uri| uri.to_string()).collect();
+            app.queue = loaded_queue(LIST_A, &[local, &[LIST_B, LIST_C]].concat());
+            for state in crate::player::replay_unavailable_start(
+                start,
+                LIST_A,
+                LIST_B,
+                native,
+                &[X],
+                expected,
+            )
+            .await
+            {
+                app.handle_local(state);
+            }
+            app.save_session();
+            app.flush_files();
+            let saved = SessionState::load(&app.dirs.session_file());
+            assert_eq!(saved.last_context.as_deref(), Some(FILTERED_VIEW));
+            assert_eq!(saved.last_added_queue, expected);
+            assert_eq!(app.queued_rows_len(), expected.len());
+            let (_, visible) = queue_uris(&app);
+            assert_eq!(visible, [expected, &[LIST_B, LIST_C]].concat());
+        }
+    }
+
+    #[test]
+    fn an_unclassified_advance_cannot_spend_a_non_head_manual_copy() {
+        let mut app = test_app("unclassified-non-head");
+        app.local_ready = true;
+        app.local.connected = true;
+        report_local_song(&mut app, LIST_A, 1, 0);
+        app.manual_queue = vec![LIST_C.into(), LIST_B.into()];
+        app.queue = loaded_queue(LIST_A, &[LIST_C, LIST_B, LIST_B]);
+        report_local_song(&mut app, LIST_B, 2, 0);
+        assert_eq!(app.manual_queue, [LIST_C, LIST_B]);
+        assert_eq!(queue_uris(&app).1, [LIST_C, LIST_B, LIST_B]);
+    }
+
+    #[test]
+    fn rollback_checks_the_confirmed_views_playable_neighbors() {
+        const D: &str = "spotify:track:000000000000000000000D";
+        let other = "spotify:album:replacement";
+        for (failed_on_old, backward, reported, keep) in [
+            (true, false, D, true),
+            (false, false, D, false),
+            (true, false, "spotify:track:elsewhere", false),
+            (true, true, LIST_B, true),
+            (false, true, LIST_B, false),
+        ] {
+            let mut app = test_app("filtered-rollback-after-preload");
+            app.local_ready = true;
+            app.local.connected = true;
+            app.play_request_from(
+                PlayRequest::tracks([LIST_A, LIST_B, LIST_C, D].map(str::to_owned).to_vec()),
+                false,
+                Some(FILTERED_VIEW.into()),
+            );
+            let old = app.play_origin_serial;
+            local_item_failure(&mut app, LIST_A, old, 1, LoadFailureEffect::SkipUnavailable);
+            report_local_song(&mut app, LIST_B, 1, old);
+            if failed_on_old {
+                local_item_failure(
+                    &mut app,
+                    LIST_C,
+                    old,
+                    2,
+                    LoadFailureEffect::PreloadUnavailable,
+                );
+            }
+            if backward {
+                report_local_song(&mut app, D, 2, old);
+                app.apply(Action::Previous, &egui::Context::default());
+            }
+            app.play_request(PlayRequest::context(other).starting_at_uri(LIST_A), false);
+            let replacement = app.play_origin_serial;
+            if !failed_on_old {
+                local_item_failure(
+                    &mut app,
+                    LIST_C,
+                    replacement,
+                    3,
+                    LoadFailureEffect::PreloadUnavailable,
+                );
+            }
+            report_local_song(&mut app, reported, if backward { 3 } else { 2 }, old);
+            app.local_start_rejected(replacement, "refused".into());
+            app.save_session();
+            app.flush_files();
+            let saved = SessionState::load(&app.dirs.session_file());
+            assert_eq!(saved.last_track.as_deref(), Some(reported));
+            assert_eq!(saved.last_context.as_deref(), keep.then_some(FILTERED_VIEW));
+            assert_eq!(
+                app.playing_context_uri().as_deref(),
+                keep.then_some(FILTERED_VIEW)
+            );
         }
     }
 

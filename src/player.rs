@@ -220,6 +220,8 @@ pub struct LocalState {
     pub error: Option<String>,
     /// Present only on the snapshot reporting a failed track load.
     pub failed_load_uri: Option<String>,
+    /// Copies of this failed URI removed from the native manual queue by this event.
+    pub removed_manual_copies: usize,
     /// Applies only to the event that supplied `failed_load_uri`.
     pub failure_effect: LoadFailureEffect,
     /// Latest Spotifast start enqueued on Spirc. Spirc does not return its native load ID.
@@ -1227,13 +1229,24 @@ impl RecoveryQueue {
         self.refreshed = false;
     }
 
-    fn unavailable(&mut self, uri: &str, advances: bool) {
+    fn unavailable(&mut self, uri: &str, advances: bool) -> usize {
+        let queued_before = self.manual.len();
         self.manual.retain(|queued| queued != uri);
+        // begin_load already took the selected manual occurrence out of the prefix.
+        let selected_failed = advances && self.selected.as_deref() == Some(uri);
+        if selected_failed {
+            self.selected = None;
+        }
         self.advancing |= advances;
+        queued_before - self.manual.len() + usize::from(selected_failed)
     }
 
     fn started(&mut self, uri: &str) -> bool {
         self.advancing = self.selected.take().as_deref() == Some(uri);
+        if !self.advancing && !self.refreshed {
+            // An unclassified start may have consumed part of the last native prefix.
+            self.manual.clear();
+        }
         self.advancing
     }
 }
@@ -1289,11 +1302,11 @@ async fn run_events(
         if let PlayerEvent::TrackChanged { audio_item } = &event {
             current.queued_after_unavailable = queue.started(&audio_item.uri);
         }
-        if let Some(snapshot) = event_snapshot(&mut current, event, request_boundary) {
+        if let Some(mut snapshot) = event_snapshot(&mut current, event, request_boundary) {
             if let Some(uri) = &snapshot.failed_load_uri
                 && snapshot.failure_effect != LoadFailureEffect::Stop
             {
-                queue.unavailable(
+                snapshot.removed_manual_copies = queue.unavailable(
                     uri,
                     snapshot.failure_effect == LoadFailureEffect::SkipUnavailable,
                 );
@@ -2384,19 +2397,23 @@ mod tests {
         request: u64,
         failed: &str,
         next: &str,
-        queued_first: bool,
+        queued_before: &[&str],
+        failed_queue_rows: &[&str],
+        queued_after: &[&str],
     ) -> Vec<LocalState> {
         use librespot_playback::player::QueueTrack;
-        let queue = |manual| {
-            let row = |p: &str| QueueTrack {
-                uri: next.to_owned(),
-                provider: p.into(),
-            };
-            let mut next_tracks = Vec::new();
-            if manual {
-                next_tracks.push(row("queue"));
-            }
-            next_tracks.push(row("context"));
+        let queue = |manual: &[&str]| {
+            let mut next_tracks: Vec<_> = manual
+                .iter()
+                .map(|uri| QueueTrack {
+                    uri: (*uri).into(),
+                    provider: "queue".into(),
+                })
+                .collect();
+            next_tracks.push(QueueTrack {
+                uri: next.into(),
+                provider: "context".into(),
+            });
             PlayerEvent::SetQueue {
                 context_uri: "spotify:web-api".into(),
                 current_track: None,
@@ -2404,36 +2421,47 @@ mod tests {
                 prev_tracks: vec![],
             }
         };
-        let track_id = SpotifyUri::from_uri(failed).unwrap();
         let mut item = interlude();
         item.track_id = SpotifyUri::from_uri(next).unwrap();
         item.uri = next.into();
         let (send, events) = tokio::sync::mpsc::unbounded_channel();
-        for event in [
-            queue(queued_first),
-            PlayerEvent::PlayRequestIdChanged { play_request_id: 1 },
-            PlayerEvent::Loading {
-                play_request_id: 1,
+        send.send(queue(queued_before)).unwrap();
+        let mut id = 0;
+        for uri in std::iter::once(failed).chain(failed_queue_rows.iter().copied()) {
+            id += 1;
+            let track_id = SpotifyUri::from_uri(uri).unwrap();
+            send.send(PlayerEvent::PlayRequestIdChanged {
+                play_request_id: id,
+            })
+            .unwrap();
+            send.send(PlayerEvent::Loading {
+                play_request_id: id,
                 track_id: track_id.clone(),
                 position_ms: 0,
-            },
-            PlayerEvent::Unavailable {
-                play_request_id: 1,
+            })
+            .unwrap();
+            send.send(PlayerEvent::Unavailable {
+                play_request_id: id,
                 track_id,
-            },
-            PlayerEvent::PlayRequestIdChanged { play_request_id: 2 },
-            queue(!queued_first),
-            PlayerEvent::TrackChanged {
-                audio_item: Box::new(item),
-            },
-            PlayerEvent::Playing {
-                play_request_id: 2,
-                track_id: SpotifyUri::from_uri(next).unwrap(),
-                position_ms: 0,
-            },
-        ] {
-            send.send(event).unwrap();
+            })
+            .unwrap();
         }
+        id += 1;
+        send.send(PlayerEvent::PlayRequestIdChanged {
+            play_request_id: id,
+        })
+        .unwrap();
+        send.send(queue(queued_after)).unwrap();
+        send.send(PlayerEvent::TrackChanged {
+            audio_item: Box::new(item),
+        })
+        .unwrap();
+        send.send(PlayerEvent::Playing {
+            play_request_id: id,
+            track_id: SpotifyUri::from_uri(next).unwrap(),
+            position_ms: 0,
+        })
+        .unwrap();
         drop(send);
         let (publish, mut reports) = tokio::sync::mpsc::unbounded_channel();
         run_events(

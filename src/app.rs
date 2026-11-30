@@ -267,7 +267,7 @@ struct ConfirmedLocalOrigin {
     sequence: u64,
     device: Option<String>,
     view_tracks: Arc<[String]>,
-    autoplay_list: Option<Arc<[String]>>,
+    autoplay_list: Option<LocalPlaybackList>,
 }
 
 fn follows_in_view(tracks: &[String], previous: &str, uri: &str) -> bool {
@@ -276,15 +276,22 @@ fn follows_in_view(tracks: &[String], previous: &str, uri: &str) -> bool {
         .any(|pair| pair[0] == previous && pair[1] == uri)
 }
 
-/// The plain list dispatched to the decoder and the row it is trying to start.
-struct PendingLocalList {
-    tracks: Vec<String>,
+/// The submitted order and the availability evidence for this playback.
+#[derive(Clone)]
+struct LocalPlaybackList {
+    tracks: Arc<[String]>,
+    request: u64,
+    unavailable: Arc<HashSet<String>>,
     index: usize,
     skipped: bool,
 }
 
-impl PendingLocalList {
-    fn from_load(load: &LoadSpec) -> Option<Self> {
+impl LocalPlaybackList {
+    fn from_load(
+        load: &LoadSpec,
+        request: u64,
+        unavailable: &Arc<HashSet<String>>,
+    ) -> Option<Self> {
         if load.context_uri.is_some() || load.uris.is_empty() {
             return None;
         }
@@ -295,39 +302,73 @@ impl PendingLocalList {
         .filter(|&index| index < load.uris.len())
         .unwrap_or(0);
         Some(Self {
-            tracks: load.uris.clone(),
+            tracks: Arc::from(load.uris.clone()),
+            request,
+            unavailable: Arc::clone(unavailable),
             index,
             skipped: false,
         })
     }
 
+    fn next_playable(&self) -> Option<&String> {
+        self.tracks[self.index..]
+            .iter()
+            .find(|track| !self.unavailable.contains(*track))
+    }
+
     fn expected_index(&self, uri: &str, shuffle: bool) -> Option<usize> {
-        if self
-            .tracks
-            .get(self.index)
-            .is_some_and(|track| track == uri)
-        {
-            Some(self.index)
-        } else if self.skipped && shuffle {
+        if !self.skipped {
+            return self
+                .tracks
+                .get(self.index)
+                .filter(|track| *track == uri)
+                .map(|_| self.index);
+        }
+        if self.unavailable.contains(uri) {
+            return None;
+        }
+        if shuffle {
             self.tracks.iter().position(|track| track == uri)
         } else {
-            None
+            let next = self.tracks[self.index..]
+                .iter()
+                .position(|track| !self.unavailable.contains(track))?
+                + self.index;
+            (self.tracks[next] == uri).then_some(next)
         }
     }
 
-    /// Connect drops every copy of the failed URI. Keep the position of the
-    /// selected occurrence among the surviving rows.
-    fn skip(&mut self, index: usize, uri: &str, shuffle: bool, repeat: RepeatMode) -> bool {
-        self.index = self.tracks[..index]
+    fn ends_with_playing(&self, uri: &str) -> bool {
+        if self.unavailable.contains(uri) {
+            // A later copy may be unavailable while this occurrence still plays.
+            // Its failed duplicate must not hide a playable song after this one.
+            let mut remaining = self.tracks[self.index..]
+                .iter()
+                .skip_while(|track| track.as_str() != uri);
+            return remaining.next().is_some()
+                && remaining.all(|track| self.unavailable.contains(track));
+        }
+        self.tracks
             .iter()
-            .filter(|track| track.as_str() != uri)
-            .count();
-        self.tracks.retain(|track| track != uri);
+            .rev()
+            .find(|track| !self.unavailable.contains(*track))
+            .is_some_and(|last| last == uri)
+    }
+
+    fn mark_unavailable(&mut self, uri: &str) {
+        if !self.unavailable.contains(uri) && self.tracks.iter().any(|track| track == uri) {
+            Arc::make_mut(&mut self.unavailable).insert(uri.to_owned());
+        }
+    }
+
+    fn skip(&mut self, index: usize, uri: &str, shuffle: bool, repeat: RepeatMode) -> bool {
+        self.mark_unavailable(uri);
+        self.index = index + 1;
         self.skipped = true;
-        if repeat == RepeatMode::Context && self.index == self.tracks.len() {
+        if self.next_playable().is_none() && (shuffle || repeat == RepeatMode::Context) {
             self.index = 0;
         }
-        self.index < self.tracks.len() || (shuffle && !self.tracks.is_empty())
+        self.next_playable().is_some()
     }
 }
 
@@ -350,7 +391,7 @@ struct AssumedContext {
     /// The local track sequence at dispatch, until the new load starts.
     waiting_local_sequence: Option<u64>,
     /// The requested list becomes an Autoplay source once its first track starts.
-    pending_local_list: Option<PendingLocalList>,
+    pending_local_list: Option<LocalPlaybackList>,
     /// Two unconfirmed starts can use identical transport URIs. A failure
     /// observed after both dispatches cannot uniquely identify either start.
     ambiguous_local_failure: bool,
@@ -977,7 +1018,7 @@ pub struct App {
     queued_play: Option<PlayRequest>,
     /// Last list confirmed by local playback. Used for autoplay because librespot
     /// cannot continue a list without a context URI.
-    local_list: Option<Arc<[String]>>,
+    local_list: Option<LocalPlaybackList>,
     /// Activated receiver waiting to appear in Spotify's device list.
     pending_transfer_to: Option<(String, Instant)>,
     /// When to take a confirming look at remote playback after a command.
@@ -4491,6 +4532,35 @@ impl App {
             state.track != self.local.track || state.track_sequence != self.local.track_sequence;
         let active_uri = state.track.as_ref().map(|track| track.uri.as_str());
         let changed_song = active_uri != self.local.track.as_ref().map(|track| track.uri.as_str());
+        if state.connected
+            && let Some(failed) = failed_load.as_deref()
+            && failure_effect != LoadFailureEffect::Stop
+        {
+            // Each list owns its evidence. A replacement can fail while the
+            // decoder still displays the confirmed song from the old list.
+            if let Some(list) = &mut self.local_list
+                && state.failure_watermark == Some(list.request)
+            {
+                list.mark_unavailable(failed);
+                if let Some(previous) = &mut self.confirmed_local_origin
+                    && previous
+                        .autoplay_list
+                        .as_ref()
+                        .is_some_and(|saved| saved.request == list.request)
+                {
+                    previous.autoplay_list = Some(list.clone());
+                }
+            }
+            if failure_effect == LoadFailureEffect::PreloadUnavailable
+                && let Some(list) = self
+                    .assumed_context
+                    .as_mut()
+                    .and_then(|origin| origin.pending_local_list.as_mut())
+                && state.failure_watermark == Some(list.request)
+            {
+                list.mark_unavailable(failed);
+            }
+        }
         if let Some(failed) = failed_load.as_deref()
             && failure_effect != LoadFailureEffect::PreloadUnavailable
             && state.failure_watermark == Some(self.play_origin_serial)
@@ -4502,13 +4572,14 @@ impl App {
                 && let Some(list) = &mut origin.pending_local_list
                 && let Some(index) = list.expected_index(failed, state.shuffle)
             {
+                list.unavailable = Arc::clone(&state.unavailable_tracks);
                 if list.skip(index, failed, state.shuffle, state.repeat) {
                     origin.waiting_local_sequence = Some(state.track_sequence);
                     origin.local_failure_seen = true;
                     origin.track = if state.shuffle {
                         None
                     } else {
-                        list.tracks.get(list.index).cloned()
+                        list.next_playable().cloned()
                     };
                 } else {
                     self.clear_local_start(Some(&state));
@@ -4527,6 +4598,7 @@ impl App {
         }
         let mut holding_local_preview = false;
         let mut local_load_started = false;
+        let mut preserve_local_queue = false;
         if let Some(origin) = &mut self.assumed_context
             && let Some(sequence) = origin.waiting_local_sequence
         {
@@ -4549,16 +4621,24 @@ impl App {
                 failed_load.is_none() && state.error.is_some() && self.local.error != state.error;
             local_load_started = started;
             if started {
-                self.local_list = origin.pending_local_list.take().map(|list| {
-                    let tracks: Arc<[String]> = list.tracks.into();
-                    if list.skipped {
-                        origin.track = active_uri.map(str::to_owned);
-                        if !origin.view_tracks.is_empty() {
-                            origin.view_tracks = Arc::clone(&tracks);
-                        }
+                preserve_local_queue = !skipped || !state.queued_after_unavailable;
+                self.local_list = origin.pending_local_list.take();
+                if let Some(list) = &mut self.local_list {
+                    list.unavailable = Arc::clone(&state.unavailable_tracks);
+                }
+                if let Some(list) = &self.local_list
+                    && list.skipped
+                {
+                    origin.track = active_uri.map(str::to_owned);
+                    if !origin.view_tracks.is_empty() {
+                        origin.view_tracks = list
+                            .tracks
+                            .iter()
+                            .filter(|track| !list.unavailable.contains(*track))
+                            .cloned()
+                            .collect();
                     }
-                    tracks
-                });
+                }
                 // If the context started first, skips issued before that start
                 // no longer own a future queue row. A Next issued after it still can.
                 self.local_queue_skips
@@ -4737,7 +4817,7 @@ impl App {
         if !pending_local_start
             && self.queued_play.is_none()
             && let Some(seed) = autoplay_seed(
-                self.local_list.as_deref(),
+                self.local_list.as_ref(),
                 self.settings.autoplay,
                 &self.local,
                 &state,
@@ -4766,7 +4846,7 @@ impl App {
             self.local.volume = volume;
         }
         if track_changed || local_load_started {
-            self.on_now_playing_changed(local_load_started);
+            self.on_now_playing_changed(preserve_local_queue);
         }
         if reconnected {
             self.replay_queued_play();
@@ -5059,7 +5139,7 @@ impl App {
         }
     }
 
-    fn on_now_playing_changed(&mut self, local_load_started: bool) {
+    fn on_now_playing_changed(&mut self, preserve_local_queue: bool) {
         // Queue consumption and saved session state follow confirmed playback,
         // not the song shown optimistically while a command is still pending.
         let Some(now) = self.now_playing_live() else {
@@ -5094,7 +5174,7 @@ impl App {
         }
         let pending_start = self.queue_start_pending.take();
         let queue_already_updated = (now.local
-            && (local_load_started || self.settle_local_skip(&now.uri)))
+            && (preserve_local_queue || self.settle_local_skip(&now.uri)))
             || pending_start.as_ref() == Some(&self.target());
         let repeating = same_uri && new_occurrence && now.repeat == RepeatMode::Track;
         // Restore the saved queue only when the remembered track resumes.
@@ -11749,7 +11829,11 @@ impl App {
                 load.repeat = Some(self.local_repeat());
                 if let Some(assumed) = &mut self.assumed_context {
                     assumed.waiting_local_sequence = Some(self.local.track_sequence);
-                    assumed.pending_local_list = PendingLocalList::from_load(&load);
+                    assumed.pending_local_list = LocalPlaybackList::from_load(
+                        &load,
+                        self.play_origin_serial,
+                        &self.local.unavailable_tracks,
+                    );
                 }
                 let shuffle_after = shuffle && load.shuffle.is_none() && !load.uris.is_empty();
                 self.backend.start_local(load, self.play_origin_serial);
@@ -16806,7 +16890,7 @@ fn local_load(request: &PlayRequest, shuffle: bool) -> LoadSpec {
 
 /// Returns the final track as the autoplay seed when a plain list ends.
 fn autoplay_seed(
-    list: Option<&[String]>,
+    list: Option<&LocalPlaybackList>,
     autoplay: bool,
     before: &LocalState,
     after: &LocalState,
@@ -16819,7 +16903,7 @@ fn autoplay_seed(
         return None;
     }
     let track = before.track.as_ref()?;
-    if list?.last() != Some(&track.uri) || track.duration_ms == 0 {
+    if !list?.ends_with_playing(&track.uri) || track.duration_ms == 0 {
         return None;
     }
     let near_end = before.position_now() + 3_000 >= track.duration_ms;
@@ -18835,6 +18919,7 @@ mod tests {
             track_sequence: sequence,
             occurrence_watermark: Some(request),
             native_load: app.local.native_load.clone(),
+            unavailable_tracks: Arc::clone(&app.local.unavailable_tracks),
             track: Some(crate::player::LocalTrack {
                 uri: song.into(),
                 ..Default::default()
@@ -19252,7 +19337,10 @@ mod tests {
             let (song, collection) = if rejected { (a, p) } else { (b, q) };
             app.save_session();
             assert_eq!(app.resume_context.as_deref(), Some(collection));
-            assert_eq!(app.local_list.as_ref().unwrap().last().unwrap(), song);
+            assert_eq!(
+                app.local_list.as_ref().unwrap().tracks.last().unwrap(),
+                song
+            );
         }
     }
 
@@ -19948,6 +20036,169 @@ mod tests {
         app.handle_local(crate::player::event_snapshot(&mut state, event, Some(request)).unwrap());
     }
 
+    const LIST_A: &str = "spotify:track:000000000000000000000A";
+    const LIST_B: &str = "spotify:track:000000000000000000000B";
+    const LIST_C: &str = "spotify:track:000000000000000000000C";
+    const FILTERED_VIEW: &str = "spotify:playlist:filtered";
+
+    fn start_recovery_list(app: &mut App) -> u64 {
+        app.play_request_from(
+            PlayRequest::tracks([LIST_A, LIST_B, LIST_C].map(str::to_owned).to_vec()),
+            false,
+            Some(FILTERED_VIEW.into()),
+        );
+        app.play_origin_serial
+    }
+
+    fn finish_recovery_song(app: &mut App) -> Option<String> {
+        let mut playing = app.local.clone();
+        playing.position_ms = 119_000;
+        playing.track.as_mut().unwrap().duration_ms = 120_000;
+        app.handle_local(playing);
+        app.backend.take_player_commands();
+        app.handle_local(LocalState {
+            playback: Playback::Stopped,
+            ..app.local.clone()
+        });
+        app.backend
+            .take_player_commands()
+            .into_iter()
+            .find_map(|cmd| match cmd {
+                PlayerCommand::Load(spec) if spec.autoplay => spec.context_uri,
+                _ => None,
+            })
+    }
+
+    #[test]
+    fn a_session_preload_failure_can_remove_a_row_before_the_view_is_loaded() {
+        let mut app = test_app("known-unavailable-before-start");
+        app.local_ready = true;
+        app.local.connected = true;
+        app.settings.autoplay = true;
+        let old = "spotify:track:old";
+        app.play_request(
+            PlayRequest::context("spotify:playlist:old").starting_at_uri(old),
+            false,
+        );
+        let earlier = app.play_origin_serial;
+        report_local_song(&mut app, old, 1, earlier);
+        local_item_failure(
+            &mut app,
+            LIST_B,
+            earlier,
+            1,
+            LoadFailureEffect::PreloadUnavailable,
+        );
+        let start = start_recovery_list(&mut app);
+        local_item_failure(
+            &mut app,
+            LIST_A,
+            start,
+            2,
+            LoadFailureEffect::SkipUnavailable,
+        );
+        age_playback_origin(&mut app);
+        report_local_song(&mut app, LIST_C, 2, earlier);
+        assert!(
+            app.assumed_context
+                .as_ref()
+                .unwrap()
+                .waiting_local_sequence
+                .is_some()
+        );
+        report_local_song(&mut app, LIST_C, 3, start);
+        app.save_session();
+        assert_eq!(app.resume_context.as_deref(), Some(FILTERED_VIEW));
+        assert_eq!(finish_recovery_song(&mut app).as_deref(), Some(LIST_C));
+    }
+
+    #[tokio::test]
+    async fn a_queued_successor_is_consumed_once_when_it_confirms_a_filtered_list() {
+        for queued_first in [true, false] {
+            let mut app = test_app("queued-row-after-unavailable-start");
+            app.local_ready = true;
+            app.local.connected = true;
+            // Either B was queued before the skip, or Add to queue beat the delayed
+            // TrackChanged for the view's B. Locally both cases show one manual B.
+            app.manual_queue = vec![LIST_B.into()];
+            let start = start_recovery_list(&mut app);
+            for state in
+                crate::player::replay_unavailable_start(start, LIST_A, LIST_B, queued_first).await
+            {
+                app.handle_local(state);
+            }
+            app.save_session();
+            app.flush_files();
+            let saved = SessionState::load(&app.dirs.session_file());
+            assert_eq!(saved.last_context.as_deref(), Some(FILTERED_VIEW));
+            let expected: &[&str] = if queued_first { &[] } else { &[LIST_B] };
+            assert_eq!(saved.last_added_queue, expected);
+        }
+    }
+
+    #[test]
+    fn a_failed_duplicate_cannot_hide_a_playable_row_after_the_current_song() {
+        for (rows, last) in [
+            (vec![LIST_A, LIST_B, LIST_B], true),
+            (vec![LIST_A, LIST_B, LIST_C, LIST_B], false),
+        ] {
+            let mut list = LocalPlaybackList::from_load(
+                &LoadSpec {
+                    uris: rows.into_iter().map(str::to_owned).collect(),
+                    ..Default::default()
+                },
+                1,
+                &Arc::default(),
+            )
+            .unwrap();
+            list.mark_unavailable(LIST_B);
+            assert_eq!(list.ends_with_playing(LIST_B), last);
+        }
+    }
+
+    #[test]
+    fn only_a_failure_from_the_confirmed_list_changes_its_autoplay_seed() {
+        for (fails, replacement, seed) in [
+            (true, false, Some(LIST_B)),
+            (false, false, None),
+            (true, true, None),
+        ] {
+            let mut app = test_app("preload-after-view-confirmation");
+            app.local_ready = true;
+            app.local.connected = true;
+            app.settings.autoplay = true;
+            let start = start_recovery_list(&mut app);
+            local_item_failure(
+                &mut app,
+                LIST_A,
+                start,
+                1,
+                LoadFailureEffect::SkipUnavailable,
+            );
+            report_local_song(&mut app, LIST_B, 1, start);
+            if replacement {
+                app.play_request(
+                    PlayRequest::tracks(vec!["spotify:track:new".into(), LIST_C.into()]),
+                    false,
+                );
+            }
+            if fails {
+                let serial = app.play_origin_serial;
+                local_item_failure(
+                    &mut app,
+                    LIST_C,
+                    serial,
+                    2,
+                    LoadFailureEffect::PreloadUnavailable,
+                );
+            }
+            if replacement {
+                app.local_start_rejected(app.play_origin_serial, "refused".into());
+            }
+            assert_eq!(finish_recovery_song(&mut app).as_deref(), seed);
+        }
+    }
+
     #[test]
     fn unavailable_items_in_a_pending_view_can_confirm_only_the_playable_successor() {
         let (a, b, c, old) = (
@@ -20073,7 +20324,7 @@ mod tests {
             (false, RepeatMode::Context, true),
             (true, RepeatMode::Off, true),
         ] {
-            let mut list = PendingLocalList::from_load(&load).unwrap();
+            let mut list = LocalPlaybackList::from_load(&load, 1, &Arc::default()).unwrap();
             let index = list.expected_index(c, shuffle).unwrap();
             assert_eq!(list.skip(index, c, shuffle, repeat), can_continue);
             assert_eq!(list.expected_index(a, shuffle).is_some(), can_continue);
@@ -32096,7 +32347,14 @@ mod tests {
                 // Old local restoration data must not be appended to the transfer.
                 app.resume_track = Some("spotify:track:metallica".into());
                 app.resume_queue = vec!["spotify:track:old-queue".into()];
-                app.local_list = Some(Arc::from(["spotify:track:bellaire".into()]));
+                app.local_list = LocalPlaybackList::from_load(
+                    &LoadSpec {
+                        uris: vec!["spotify:track:bellaire".into()],
+                        ..Default::default()
+                    },
+                    1,
+                    &Arc::default(),
+                );
                 match snapshot {
                     "stale" => {
                         app.remote.as_mut().unwrap().received_at = Instant::now() - REMOTE_FRESH
@@ -38534,7 +38792,15 @@ mod tests {
             connected: true,
             ..LocalState::default()
         };
-        let list: Vec<String> = vec!["spotify:track:first".into(), "spotify:track:last".into()];
+        let list = LocalPlaybackList::from_load(
+            &LoadSpec {
+                uris: vec!["spotify:track:first".into(), "spotify:track:last".into()],
+                ..Default::default()
+            },
+            1,
+            &Arc::default(),
+        )
+        .unwrap();
         assert_eq!(
             autoplay_seed(Some(&list), true, &playing, &stopped).as_deref(),
             Some("spotify:track:last")

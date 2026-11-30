@@ -29,7 +29,11 @@ preview lasts at most eight seconds from the start request. The player can
 still skip an unavailable item and continue the collection.
 If the first song of a filtered list is unavailable on this computer, the
 collection link returns when the next playable song starts. With Autoplay on,
-the last playable song can then start recommendations.
+the last playable song can then start recommendations. Songs already known
+to be unavailable in this Connect session are skipped too. If a later song
+fails to preload, Autoplay follows the last song the list could play.
+A manually queued copy that plays first leaves **Playing next** immediately,
+including when the view contains another copy of that song.
 On another device, the link follows the same song or a known next song from
 the view or queue, including consecutive queued copies and the song that
 follows them. Starting an unrelated song on that device clears the link

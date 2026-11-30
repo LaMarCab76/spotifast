@@ -7,6 +7,7 @@
 //! cluster state in sync so phones and other clients see what this device
 //! is doing.
 
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -193,6 +194,10 @@ pub enum LoadFailureEffect {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LocalState {
     pub native_load: Option<NativeLoad>,
+    /// URIs marked unavailable in this Connect session, including speculative preloads.
+    pub unavailable_tracks: Arc<HashSet<String>>,
+    /// This occurrence advanced from an unavailable item into a native manual queue row.
+    pub queued_after_unavailable: bool,
     pub playback: Playback,
     pub track: Option<LocalTrack>,
     /// The Connect track playing as a recommendation after a collection.
@@ -313,6 +318,22 @@ pub struct LoadSpec {
 pub enum PlaybackResume {
     Session(Arc<librespot_connect::PlaybackSnapshot>),
     Track(LoadSpec),
+}
+
+/// Session availability travels with the Connect snapshot it describes.
+#[derive(Clone, Debug)]
+pub(crate) struct RecoveryPoint {
+    playback: PlaybackResume,
+    unavailable_tracks: Arc<HashSet<String>>,
+}
+
+impl From<PlaybackResume> for RecoveryPoint {
+    fn from(playback: PlaybackResume) -> Self {
+        Self {
+            playback,
+            unavailable_tracks: Arc::default(),
+        }
+    }
 }
 
 impl LoadSpec {
@@ -571,6 +592,7 @@ impl Engine {
             initial_volume: config.initial_volume,
             disable_volume: false,
             volume_steps: 64,
+            emit_set_queue_events: true,
             ..ConnectConfig::default()
         };
         let (spirc, spirc_task) = Spirc::new(
@@ -616,6 +638,8 @@ impl Engine {
 
         {
             let mut current = state.lock().unwrap_or_else(|p| p.into_inner());
+            current.unavailable_tracks = Arc::default();
+            current.queued_after_unavailable = false;
             current.connected = true;
             current.username = session.username();
             notify(EngineEvent::State(current.clone()));
@@ -899,15 +923,28 @@ impl Engine {
         })
     }
 
+    pub(crate) fn recovery_point(&self) -> Option<RecoveryPoint> {
+        let playback = self.resume_point()?;
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        Some(RecoveryPoint {
+            playback,
+            unavailable_tracks: Arc::clone(&state.unavailable_tracks),
+        })
+    }
+
     pub fn resume(&self, resume: PlaybackResume) -> Result<()> {
-        // A carried song is picked up where it has got to, playing or
-        // paused as it is now, not where the session dropped: the player
-        // already has it, so the restore only lines its decoder up.
+        self.recover(resume.into())
+    }
+
+    pub(crate) fn recover(&self, point: RecoveryPoint) -> Result<()> {
         let now = self.carrying().then(|| self.keep_player().now()).flatten();
         self.stop_carrying();
-        match resume_from(resume, now.as_ref()) {
+        match resume_from(point.playback, now.as_ref()) {
             PlaybackResume::Session(snapshot) => {
-                self.spirc.restore_playback(snapshot).map_err(Into::into)
+                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                self.spirc.restore_playback(snapshot)?;
+                state.unavailable_tracks = point.unavailable_tracks;
+                Ok(())
             }
             PlaybackResume::Track(spec) => self.send_command(PlayerCommand::Load(spec), None),
         }
@@ -1153,6 +1190,54 @@ async fn watch_autoplay(
     }
 }
 
+/// Connect preserves the leading manual rows across a list load and consumes
+/// them before the list when Unavailable advances playback. Queue changes and
+/// load IDs arrive on the same ordered player channel.
+#[derive(Default)]
+struct RecoveryQueue {
+    manual: VecDeque<String>,
+    refreshed: bool,
+    advancing: bool,
+    selected: Option<String>,
+}
+
+impl RecoveryQueue {
+    fn replace(&mut self, next: &[librespot_playback::player::QueueTrack]) {
+        self.manual.clear();
+        self.manual.extend(
+            next.iter()
+                .take_while(|row| row.provider == "queue")
+                .map(|row| row.uri.clone()),
+        );
+        self.refreshed = true;
+    }
+
+    fn begin_load(&mut self, same_start: bool) {
+        // Freeze the evidence before a later Add to queue or Clear queue. An
+        // ordinary load can bypass the queue entirely, even for the same URI.
+        self.selected = if self.advancing && same_start {
+            self.manual.pop_front()
+        } else {
+            if !self.refreshed {
+                self.manual.clear();
+            }
+            None
+        };
+        self.advancing = false;
+        self.refreshed = false;
+    }
+
+    fn unavailable(&mut self, uri: &str, advances: bool) {
+        self.manual.retain(|queued| queued != uri);
+        self.advancing |= advances;
+    }
+
+    fn started(&mut self, uri: &str) -> bool {
+        self.advancing = self.selected.take().as_deref() == Some(uri);
+        self.advancing
+    }
+}
+
 async fn run_events(
     mut events: tokio::sync::mpsc::UnboundedReceiver<PlayerEvent>,
     state: Arc<Mutex<LocalState>>,
@@ -1161,7 +1246,12 @@ async fn run_events(
 ) {
     let mut play_request_id = None;
     let mut request_boundary = None;
+    let mut queue = RecoveryQueue::default();
     while let Some(event) = events.recv().await {
+        if let PlayerEvent::SetQueue { next_tracks, .. } = &event {
+            queue.replace(next_tracks);
+            continue;
+        }
         if let PlayerEvent::PlayRequestIdChanged {
             play_request_id: next,
         } = &event
@@ -1169,6 +1259,9 @@ async fn run_events(
             if play_request_id != Some(*next) {
                 play_request_id = Some(*next);
                 let mut current = state.lock().unwrap_or_else(|p| p.into_inner());
+                queue.begin_load(
+                    request_boundary.is_some() && request_boundary == current.submitted_start,
+                );
                 request_boundary = current.submitted_start;
                 current.native_load = Some(NativeLoad {
                     id: *next,
@@ -1183,11 +1276,28 @@ async fn run_events(
         {
             continue;
         }
+        if matches!(
+            event,
+            PlayerEvent::Stopped { .. } | PlayerEvent::SessionDisconnected { .. }
+        ) {
+            queue = RecoveryQueue::default();
+        }
         audio.handle_player_event(&event);
         // Publish while holding the state lock, so the Connect watcher
         // and audio events reach the app in the order they updated it.
         let mut current = state.lock().unwrap_or_else(|p| p.into_inner());
+        if let PlayerEvent::TrackChanged { audio_item } = &event {
+            current.queued_after_unavailable = queue.started(&audio_item.uri);
+        }
         if let Some(snapshot) = event_snapshot(&mut current, event, request_boundary) {
+            if let Some(uri) = &snapshot.failed_load_uri
+                && snapshot.failure_effect != LoadFailureEffect::Stop
+            {
+                queue.unavailable(
+                    uri,
+                    snapshot.failure_effect == LoadFailureEffect::SkipUnavailable,
+                );
+            }
             notify(EngineEvent::State(snapshot));
         }
     }
@@ -1222,6 +1332,13 @@ pub(crate) fn event_snapshot(
         PlayerEvent::Unavailable { .. } => LoadFailureEffect::PreloadUnavailable,
         _ => LoadFailureEffect::Stop,
     };
+    if state.connected
+        && failure_effect != LoadFailureEffect::Stop
+        && let Some(uri) = &failed_load_uri
+        && !state.unavailable_tracks.contains(uri)
+    {
+        Arc::make_mut(&mut state.unavailable_tracks).insert(uri.clone());
+    }
     (apply_event(state, event) || failed_load_uri.is_some()).then(|| LocalState {
         failure_watermark: failed_load_uri.as_ref().and(request_boundary),
         failure_effect,
@@ -1380,7 +1497,7 @@ pub(crate) fn apply_event(state: &mut LocalState, event: PlayerEvent) -> bool {
         | PlayerEvent::PlayRequestIdChanged { .. }
         | PlayerEvent::AutoPlayChanged { .. }
         | PlayerEvent::FilterExplicitContentChanged { .. }
-        // Only sent when `ConnectConfig::emit_set_queue_events` asks for it.
+        // The ordered event reader accounts for the native queue before projecting state.
         | PlayerEvent::SetQueue { .. } => false,
     }
 }
@@ -1583,6 +1700,9 @@ fn read_lyrics(bytes: &[u8]) -> (Option<serde_json::Value>, String) {
     };
     (Some(json), outcome)
 }
+
+#[cfg(test)]
+pub(crate) use tests::replay_unavailable_start;
 
 #[cfg(test)]
 mod tests {
@@ -2256,6 +2376,86 @@ mod tests {
         assert_eq!(first.failed_load_uri, second.failed_load_uri);
         drop(send);
         task.await.unwrap();
+    }
+
+    /// Replay the ordered native channel, including a queue edit after the
+    /// successor was selected but before its metadata reached the app.
+    pub(crate) async fn replay_unavailable_start(
+        request: u64,
+        failed: &str,
+        next: &str,
+        queued_first: bool,
+    ) -> Vec<LocalState> {
+        use librespot_playback::player::QueueTrack;
+        let queue = |manual| {
+            let row = |p: &str| QueueTrack {
+                uri: next.to_owned(),
+                provider: p.into(),
+            };
+            let mut next_tracks = Vec::new();
+            if manual {
+                next_tracks.push(row("queue"));
+            }
+            next_tracks.push(row("context"));
+            PlayerEvent::SetQueue {
+                context_uri: "spotify:web-api".into(),
+                current_track: None,
+                next_tracks,
+                prev_tracks: vec![],
+            }
+        };
+        let track_id = SpotifyUri::from_uri(failed).unwrap();
+        let mut item = interlude();
+        item.track_id = SpotifyUri::from_uri(next).unwrap();
+        item.uri = next.into();
+        let (send, events) = tokio::sync::mpsc::unbounded_channel();
+        for event in [
+            queue(queued_first),
+            PlayerEvent::PlayRequestIdChanged { play_request_id: 1 },
+            PlayerEvent::Loading {
+                play_request_id: 1,
+                track_id: track_id.clone(),
+                position_ms: 0,
+            },
+            PlayerEvent::Unavailable {
+                play_request_id: 1,
+                track_id,
+            },
+            PlayerEvent::PlayRequestIdChanged { play_request_id: 2 },
+            queue(!queued_first),
+            PlayerEvent::TrackChanged {
+                audio_item: Box::new(item),
+            },
+            PlayerEvent::Playing {
+                play_request_id: 2,
+                track_id: SpotifyUri::from_uri(next).unwrap(),
+                position_ms: 0,
+            },
+        ] {
+            send.send(event).unwrap();
+        }
+        drop(send);
+        let (publish, mut reports) = tokio::sync::mpsc::unbounded_channel();
+        run_events(
+            events,
+            Arc::new(Mutex::new(LocalState {
+                connected: true,
+                submitted_start: Some(request),
+                ..Default::default()
+            })),
+            Arc::new(move |event| {
+                if let EngineEvent::State(snapshot) = event {
+                    publish.send(snapshot).unwrap();
+                }
+            }),
+            AudioControl::new(200),
+        )
+        .await;
+        let mut snapshots = vec![];
+        while let Some(state) = reports.recv().await {
+            snapshots.push(state);
+        }
+        snapshots
     }
 
     #[tokio::test]

@@ -27,7 +27,7 @@ use crate::images::{ArtLoader, art_palette};
 use crate::model::{PlaylistCache, TopPeriod};
 use crate::paths::AppDirs;
 use crate::player::{
-    Engine, EngineConfig, EngineEvent, Heard, KeptPlayer, LocalState, PlaybackResume, PlayerCommand,
+    Engine, EngineConfig, EngineEvent, Heard, KeptPlayer, LocalState, PlayerCommand, RecoveryPoint,
 };
 use crate::session_reads;
 use crate::settings::ProxyConfig;
@@ -1952,9 +1952,9 @@ struct Worker {
     reconnects: Vec<Instant>,
     /// What the engine was playing when it went down, to load again once
     /// the next one is up.
-    resume: Option<PlaybackResume>,
+    resume: Option<RecoveryPoint>,
     /// A pickup in flight: the load to repeat and how often it was tried.
-    resume_verify: Option<(PlaybackResume, u8)>,
+    resume_verify: Option<(RecoveryPoint, u8)>,
     /// The player of an engine whose session dropped, still playing what it
     /// had fetched, for the next engine to carry on with (#268).
     kept_player: Option<KeptPlayer>,
@@ -2486,8 +2486,11 @@ impl Worker {
                         Some(request) => Event::LocalStartRejected { request, message },
                         None => Event::Error(message),
                     };
-                    if matches!(&command, PlayerCommand::Load(_)) {
+                    // A delayed restore must not reapply the old session's
+                    // queue or availability after the user picked a new source.
+                    if matches!(&command, PlayerCommand::Load(_) | PlayerCommand::Transfer) {
                         self.resume = None;
+                        self.resume_verify = None;
                     }
                     match &self.engine {
                         // Until the new session picks the song up, it has
@@ -3838,7 +3841,7 @@ impl Worker {
         self.playlist_header_lookup.requeue_active_for_new_engine();
         self.carry_volume();
         if let Some(engine) = self.engine.take() {
-            self.resume = engine.resume_point();
+            self.resume = engine.recovery_point();
             engine.shutdown();
         }
     }
@@ -3855,7 +3858,7 @@ impl Worker {
             // A replacement that dropped before picking the song up has no
             // playback of its own to give: the first pickup stands.
             if !engine.carrying() || self.resume.is_none() {
-                self.resume = engine.resume_point();
+                self.resume = engine.recovery_point();
             }
             self.kept_player = Some(engine.keep_player());
         }
@@ -4404,7 +4407,7 @@ impl Worker {
             "restoring playback on the new session (try {})",
             attempts + 1
         );
-        if let Err(error) = engine.resume(spec.clone()) {
+        if let Err(error) = engine.recover(spec.clone()) {
             log::warn!("unable to pick playback up again: {error}");
         }
         self.resume_verify = Some((spec, attempts + 1));
@@ -10337,7 +10340,8 @@ mod tests {
         let _entered = runtime.enter();
         super::authorization_tests::verify(&mut worker, ApiSource::Shared, "alice");
         worker.network_reachable = false;
-        worker.resume = Some(PlaybackResume::Track(crate::player::LoadSpec::default()));
+        worker.resume =
+            Some(crate::player::PlaybackResume::Track(crate::player::LoadSpec::default()).into());
         worker.reconnect_engine();
         assert!(worker.resume.is_some());
         assert!(worker.waiting_for_network);
@@ -10357,7 +10361,8 @@ mod tests {
         worker.playback_grant = Some(Credentials::with_password("alice", "grant"));
         worker.network_reachable = false;
         worker.waiting_for_network = true;
-        worker.resume = Some(PlaybackResume::Track(crate::player::LoadSpec::default()));
+        worker.resume =
+            Some(crate::player::PlaybackResume::Track(crate::player::LoadSpec::default()).into());
 
         let (commands, receiver) = mpsc::unbounded_channel();
         commands.send(Command::NetworkStatus(true)).unwrap();
@@ -10379,7 +10384,8 @@ mod tests {
         let _entered = runtime.enter();
         super::authorization_tests::verify(&mut worker, ApiSource::Shared, "alice");
         worker.engine_attempt = 2;
-        worker.resume = Some(PlaybackResume::Track(crate::player::LoadSpec::default()));
+        worker.resume =
+            Some(crate::player::PlaybackResume::Track(crate::player::LoadSpec::default()).into());
         let session_generation = worker.album_type_lookup.session_generation;
 
         worker.on_engine_connected(session_generation, None, Some("stale failure".into()), 1);
@@ -10398,7 +10404,8 @@ mod tests {
         let _entered = runtime.enter();
         super::authorization_tests::verify(&mut worker, ApiSource::Shared, "alice");
         worker.waiting_for_network = true;
-        worker.resume = Some(PlaybackResume::Track(crate::player::LoadSpec::default()));
+        worker.resume =
+            Some(crate::player::PlaybackResume::Track(crate::player::LoadSpec::default()).into());
 
         let (commands, receiver) = mpsc::unbounded_channel();
         commands
@@ -10426,7 +10433,8 @@ mod tests {
         super::authorization_tests::verify(&mut worker, ApiSource::Shared, "alice");
         worker.network_reachable = false;
         worker.engine_attempt = 1;
-        worker.resume = Some(PlaybackResume::Track(crate::player::LoadSpec::default()));
+        worker.resume =
+            Some(crate::player::PlaybackResume::Track(crate::player::LoadSpec::default()).into());
         let session_generation = worker.album_type_lookup.session_generation;
 
         worker.on_engine_connected(session_generation, None, Some("timed out".into()), 1);
@@ -10555,7 +10563,8 @@ mod tests {
 
         worker.playback_grant = Some(Credentials::with_password("alice", "grant"));
         worker.network_reachable = false;
-        worker.resume = Some(PlaybackResume::Track(crate::player::LoadSpec::default()));
+        worker.resume =
+            Some(crate::player::PlaybackResume::Track(crate::player::LoadSpec::default()).into());
 
         worker.resume_engine();
 
@@ -10603,7 +10612,8 @@ mod tests {
 
         worker.playback_grant = Some(Credentials::with_password("alice", "grant"));
         worker.engine_attempt = 1;
-        worker.resume = Some(PlaybackResume::Track(crate::player::LoadSpec::default()));
+        worker.resume =
+            Some(crate::player::PlaybackResume::Track(crate::player::LoadSpec::default()).into());
         let session_generation = worker.album_type_lookup.session_generation;
 
         // Connection was in flight when outage occurred
@@ -10651,7 +10661,8 @@ mod tests {
 
         worker.playback_grant = Some(Credentials::with_password("alice", "grant"));
         worker.engine_attempt = 1;
-        worker.resume = Some(PlaybackResume::Track(crate::player::LoadSpec::default()));
+        worker.resume =
+            Some(crate::player::PlaybackResume::Track(crate::player::LoadSpec::default()).into());
         let session_generation = worker.album_type_lookup.session_generation;
 
         // Waiting for network flagged from an outage

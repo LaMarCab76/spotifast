@@ -17,7 +17,9 @@ collection when you start from a sorted or filtered view. The origin stays
 visible through pause and resume and while the same collection continues,
 even if a playback update omits the collection.
 If this computer cannot start a new selection, the queue returns to the
-collection of the song still playing. If nothing is playing, the link clears.
+collection of the song still playing. If that song finishes a filtered list,
+Autoplay can still use it to start recommendations. If nothing is playing,
+the link clears.
 When a collection does not specify a first song and a load fails, the
 preview lasts at most eight seconds from the start request. The player can
 still skip an unavailable item and continue the collection.
@@ -127,8 +129,9 @@ not consume a queue row or restore an older queue saved on this computer.
    clicked its queue row, or another device skipped to it. Only that
    occurrence leaves: another copy you queued remains until its own turn.
 
-4. **Next removes the top row right away.** The app doesn't wait for
-   Spotify to confirm it.
+4. **Next removes the top row right away.** If you start an album on this
+   computer before the player confirms the skip, any other copies you
+   queued stay in place until they play.
 
 5. **Playing a row from the queue skips to it.** The rows above it are
    skipped and removed, as if you had pressed Next down to it. The rows

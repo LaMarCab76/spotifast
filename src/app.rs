@@ -237,6 +237,14 @@ impl RemoteOrigin {
     }
 }
 
+/// One optimistically removed row. A cold decoder load can be superseded
+/// before its track plays, including when both rows have the same URI.
+struct LocalQueueSkip {
+    start_request: u64,
+    uri: String,
+    loading_id: Option<u64>,
+}
+
 /// Collection and autoplay state for a confirmed local track occurrence.
 struct ConfirmedLocalOrigin {
     uri: Option<String>,
@@ -274,8 +282,8 @@ struct AssumedContext {
     /// Two unconfirmed starts can use identical transport URIs. A failure
     /// observed after both dispatches cannot uniquely identify either start.
     ambiguous_local_failure: bool,
-    /// A failed item of an unoffset collection may still be skipped by the engine.
-    /// Bound the visible preview without preventing a later successful item.
+    /// An output error or a failed item can leave the outcome unknown. Bound
+    /// the visible preview while still accepting a later successful start.
     local_failure_seen: bool,
 }
 
@@ -996,7 +1004,7 @@ pub struct App {
     queue_start_pending: Option<Target>,
     /// Local Next commands whose queue rows have already been removed. A later
     /// load can supersede these commands before their track events arrive.
-    local_queue_skips: VecDeque<(u64, String)>,
+    local_queue_skips: VecDeque<LocalQueueSkip>,
     pub playlist_busy: bool,
     pub quit_requested: bool,
     /// Wheel step, Linux touchpad scale and glide, and the axis a gesture
@@ -4369,6 +4377,11 @@ impl App {
     }
 
     fn handle_local(&mut self, mut state: LocalState) {
+        if state.native_load != self.local.native_load
+            && let Some(load) = &state.native_load
+        {
+            self.observe_local_queue_load(load);
+        }
         let failed_load = state.failed_load_uri.take();
         if self
             .local_transfer_sequence
@@ -4423,12 +4436,15 @@ impl App {
                 // If the context started first, skips issued before that start
                 // no longer own a future queue row. A Next issued after it still can.
                 self.local_queue_skips
-                    .retain(|(request, _)| *request == self.play_origin_serial);
+                    .retain(|skip| skip.start_request == self.play_origin_serial);
             }
-            if started || reached_autoplay || !state.connected || output_error {
+            if started || reached_autoplay || !state.connected {
                 origin.waiting_local_sequence = None;
                 origin.local_failure_seen = false;
             } else {
+                // A sink error can still describe the previous occurrence. A
+                // later TrackChanged can identify the requested start.
+                origin.local_failure_seen |= output_error;
                 waiting_for_load =
                     !origin.local_failure_seen || origin.at.elapsed() < ASSUMED_CONTEXT_HOLD;
             }
@@ -4452,6 +4468,11 @@ impl App {
                 && state.repeat == RepeatMode::Track
                 && state.occurrence_watermark == self.local.occurrence_watermark
                 && state.occurrence_watermark != Some(self.play_origin_serial))
+                || self.local_queue_skips.iter().any(|skip| {
+                    skip.uri == uri
+                        && skip.start_request != self.play_origin_serial
+                        && state.occurrence_watermark.unwrap_or(0) == skip.start_request
+                })
                 || follows_in_view(&previous.view_tracks, &previous.song, uri)
                 || self.queue.get().is_some_and(|queue| {
                     queue
@@ -4493,6 +4514,16 @@ impl App {
         if held_volume.is_none() && state.volume != self.settings.volume {
             self.settings.volume = state.volume;
             self.settings_dirty = true;
+        }
+        if state.seek_sequence != self.local.seek_sequence
+            && !track_changed
+            && state.position_ms == 0
+            && (!self.local.replay_pending || state.replay_pending)
+            && self.queue_start_pending == Some(Target::Local)
+            && self.local_transfer_sequence.is_none()
+        {
+            // Previous restarted this song. Its next queue row still has to play.
+            self.queue_start_pending = None;
         }
         if state.seek_sequence != self.local.seek_sequence || track_changed {
             self.pending_local_position = None;
@@ -4921,9 +4952,10 @@ impl App {
         if !now.local {
             self.local_queue_skips.clear();
         }
+        let pending_start = self.queue_start_pending.take();
         let queue_already_updated = (now.local
             && (local_load_started || self.settle_local_skip(&now.uri)))
-            || self.queue_start_pending.take().as_ref() == Some(&self.target());
+            || pending_start.as_ref() == Some(&self.target());
         let repeating = same_uri && new_occurrence && now.repeat == RepeatMode::Track;
         // Restore the saved queue only when the remembered track resumes.
         if !self.resume_queue.is_empty() {
@@ -8236,10 +8268,39 @@ impl App {
         if target == Target::Local {
             self.queue_start_pending = None;
             self.local_queue_skips
-                .extend(rows.into_iter().map(|uri| (self.play_origin_serial, uri)));
+                .extend(rows.into_iter().map(|uri| LocalQueueSkip {
+                    start_request: self.play_origin_serial,
+                    uri,
+                    loading_id: None,
+                }));
         } else {
             self.local_queue_skips.clear();
             self.queue_start_pending = Some(target);
+        }
+    }
+
+    fn observe_local_queue_load(&mut self, load: &crate::player::NativeLoad) {
+        // Retire a skip whose decoder was superseded before TrackChanged.
+        self.local_queue_skips
+            .retain(|skip| skip.loading_id.is_none_or(|id| id == load.id));
+        let Some(uri) = load.loading_uri.as_deref() else {
+            return;
+        };
+        let Some(skip) = self
+            .local_queue_skips
+            .iter_mut()
+            .find(|skip| skip.uri == uri)
+        else {
+            return;
+        };
+        // A collection load may be starting this URI before a Next issued after it.
+        let starting_collection = skip.start_request == self.play_origin_serial
+            && self.assumed_context.as_ref().is_some_and(|origin| {
+                origin.waiting_local_sequence.is_some()
+                    && origin.track.as_deref().is_none_or(|track| track == uri)
+            });
+        if !starting_collection {
+            skip.loading_id = Some(load.id);
         }
     }
 
@@ -8247,7 +8308,7 @@ impl App {
         if let Some(index) = self
             .local_queue_skips
             .iter()
-            .position(|(_, skipped)| skipped == uri)
+            .position(|skip| skip.uri == uri)
         {
             self.local_queue_skips.drain(..=index);
             true
@@ -18587,6 +18648,165 @@ mod tests {
                 [c],
                 "a later queued copy must still be consumed"
             );
+        }
+    }
+
+    fn report_local_song(app: &mut App, song: &str, sequence: u64, request: u64) {
+        app.handle_local(LocalState {
+            connected: true,
+            playback: Playback::Playing,
+            track_sequence: sequence,
+            occurrence_watermark: Some(request),
+            native_load: app.local.native_load.clone(),
+            track: Some(crate::player::LocalTrack {
+                uri: song.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    }
+
+    #[test]
+    fn a_pending_next_identifies_the_old_collection_when_a_replacement_fails() {
+        let (a, b, q) = ("spotify:track:a", "spotify:track:b", "spotify:track:q");
+        let mut app = test_app("skip-before-rejected-album");
+        app.local_ready = true;
+        app.local.connected = true;
+        app.play_request(
+            PlayRequest::context("spotify:album:p").starting_at_uri(a),
+            false,
+        );
+        let first = app.play_origin_serial;
+        report_local_song(&mut app, a, 1, first);
+        app.queue = loaded_queue(a, &[b]);
+        app.apply(Action::Next, &egui::Context::default());
+        app.play_request(
+            PlayRequest::context("spotify:album:q").starting_at_uri(q),
+            false,
+        );
+        report_local_song(&mut app, b, 2, first);
+        app.local_start_rejected(app.play_origin_serial, "refused".into());
+        app.save_session();
+        assert_eq!(app.resume_track.as_deref(), Some(b));
+        assert_eq!(app.resume_context.as_deref(), Some("spotify:album:p"));
+        assert_eq!(app.playing_context_uri(), app.resume_context);
+    }
+
+    #[test]
+    fn previous_seeking_to_zero_cannot_consume_a_later_queue_advance() {
+        let (a, b, c) = ("spotify:track:a", "spotify:track:b", "spotify:track:c");
+        for delayed_next in [false, true] {
+            let mut app = test_app("previous-seek-after-next");
+            app.local_ready = true;
+            app.local.connected = true;
+            report_local_song(&mut app, a, 1, 0);
+            app.queue = loaded_queue(a, &[b, c]);
+            app.manual_queue = vec![b.into(), c.into()];
+            app.apply(Action::Next, &egui::Context::default());
+            if !delayed_next {
+                report_local_song(&mut app, b, 2, 0);
+            }
+            app.apply(Action::Previous, &egui::Context::default());
+            if delayed_next {
+                report_local_song(&mut app, b, 2, 0);
+            } else {
+                app.handle_local(LocalState {
+                    seek_sequence: 1,
+                    position_ms: 0,
+                    ..app.local.clone()
+                });
+            }
+            report_local_song(&mut app, c, 3, 0);
+            app.save_session();
+            app.flush_files();
+            assert!(
+                SessionState::load(&app.dirs.session_file())
+                    .last_added_queue
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn a_queue_jump_charges_each_duplicate_even_if_one_load_is_superseded() {
+        let (a, b, c) = ("spotify:track:a", "spotify:track:b", "spotify:track:c");
+        for first_started in [true, false] {
+            let mut app = test_app("duplicate-queue-jump");
+            app.local_ready = true;
+            app.local.connected = true;
+            report_local_song(&mut app, a, 1, 0);
+            app.queue = loaded_queue(a, &[b, b, b, c]);
+            app.manual_queue = vec![b.into(), b.into(), b.into(), c.into()];
+            app.play_queue_item(1, b.into());
+            assert_eq!(app.manual_queue, [b, c]);
+            let mut sequence = 1;
+            for (id, starts) in [(7, first_started), (8, true), (9, true)] {
+                app.handle_local(LocalState {
+                    native_load: Some(crate::player::NativeLoad {
+                        id,
+                        loading_uri: Some(b.into()),
+                    }),
+                    loading: true,
+                    ..app.local.clone()
+                });
+                if starts {
+                    sequence += 1;
+                    report_local_song(&mut app, b, sequence, 0);
+                    if id < 9 {
+                        assert_eq!(app.manual_queue, [b, c]);
+                    }
+                }
+            }
+            app.save_session();
+            app.flush_files();
+            assert_eq!(
+                SessionState::load(&app.dirs.session_file()).last_added_queue,
+                [c]
+            );
+        }
+    }
+
+    #[test]
+    fn an_output_error_keeps_the_confirmed_song_and_autoplay_list_until_replacement() {
+        let (a, b) = ("spotify:track:a", "spotify:track:b");
+        let (p, q) = ("spotify:playlist:first", "spotify:album:second");
+        for rejected in [false, true] {
+            let mut app = test_app("output-error-pending-start");
+            app.local_ready = true;
+            app.local.connected = true;
+            let start = |app: &mut App, last: &str, collection: &str| {
+                app.play_request_from(
+                    PlayRequest::tracks(vec!["spotify:track:intro".into(), last.into()])
+                        .starting_at_index(1),
+                    false,
+                    Some(collection.into()),
+                );
+            };
+            start(&mut app, a, p);
+            let first = app.play_origin_serial;
+            report_local_song(&mut app, a, 1, first);
+            start(&mut app, b, q);
+            let second = app.play_origin_serial;
+            app.handle_local(LocalState {
+                error: Some("audio output interrupted".into()),
+                ..app.local.clone()
+            });
+            app.save_session();
+            app.flush_files();
+            let saved = SessionState::load(&app.dirs.session_file());
+            assert_eq!(
+                (saved.last_track.as_deref(), saved.last_context.as_deref()),
+                (Some(a), Some(p))
+            );
+            if rejected {
+                app.local_start_rejected(second, "refused".into());
+            } else {
+                report_local_song(&mut app, b, 2, second);
+            }
+            let (song, collection) = if rejected { (a, p) } else { (b, q) };
+            app.save_session();
+            assert_eq!(app.resume_context.as_deref(), Some(collection));
+            assert_eq!(app.local_list.as_ref().unwrap().last().unwrap(), song);
         }
     }
 

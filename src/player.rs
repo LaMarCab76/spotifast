@@ -173,8 +173,17 @@ impl LocalTrack {
 /// text itself.
 pub const AUDIO_KEY_REFUSED: &str = "Spotify refused the audio key. Try again later";
 
+/// A decoder load can be replaced before it produces a TrackChanged event.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativeLoad {
+    pub id: u64,
+    /// Cached tracks can start directly, without a Loading event.
+    pub loading_uri: Option<Arc<str>>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LocalState {
+    pub native_load: Option<NativeLoad>,
     pub playback: Playback,
     pub track: Option<LocalTrack>,
     /// The Connect track playing as a recommendation after a collection.
@@ -1150,6 +1159,10 @@ async fn run_events(
                 play_request_id = Some(*next);
                 let mut current = state.lock().unwrap_or_else(|p| p.into_inner());
                 request_boundary = current.submitted_start;
+                current.native_load = Some(NativeLoad {
+                    id: *next,
+                    loading_uri: None,
+                });
                 current.pending_load_position_ms = None;
             }
             continue;
@@ -1218,7 +1231,11 @@ pub(crate) fn apply_event(state: &mut LocalState, event: PlayerEvent) -> bool {
             changed |= set(&mut state.position_at, None);
             changed
         }
-        PlayerEvent::Loading { position_ms, .. } => {
+        PlayerEvent::Loading { position_ms, track_id, play_request_id } => {
+            let changed_load = set(&mut state.native_load, Some(NativeLoad {
+                id: play_request_id,
+                loading_uri: Some(track_id.to_uri().into()),
+            }));
             // Loading can still display the old track. Freeze its position and
             // keep the new offset for the occurrence that TrackChanged identifies.
             let shown_position = if state.track.is_some() { state.position_now() } else { position_ms };
@@ -1228,6 +1245,7 @@ pub(crate) fn apply_event(state: &mut LocalState, event: PlayerEvent) -> bool {
             } else {
                 false
             };
+            changed |= changed_load;
             changed |= set(&mut state.loading, true);
             changed |= set(&mut state.position_ms, shown_position);
             changed |= set(&mut state.position_at, None);
@@ -2201,6 +2219,55 @@ mod tests {
         assert_eq!(first.failed_load_uri, second.failed_load_uri);
         drop(send);
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn two_native_loads_of_one_song_are_observable_before_either_starts() {
+        let (send, events) = tokio::sync::mpsc::unbounded_channel();
+        let (publish, mut snapshots) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(run_events(
+            events,
+            Arc::default(),
+            Arc::new(move |event| {
+                if let EngineEvent::State(snapshot) = event {
+                    publish.send(snapshot).unwrap();
+                }
+            }),
+            AudioControl::new(200),
+        ));
+        for id in [7, 8] {
+            send.send(PlayerEvent::PlayRequestIdChanged {
+                play_request_id: id,
+            })
+            .unwrap();
+            send.send(PlayerEvent::Loading {
+                play_request_id: id,
+                track_id: uri(),
+                position_ms: 0,
+            })
+            .unwrap();
+        }
+        send.send(PlayerEvent::TrackChanged {
+            audio_item: Box::new(interlude()),
+        })
+        .unwrap();
+        drop(send);
+        task.await.unwrap();
+        for id in [7, 8] {
+            let loading = snapshots.recv().await.unwrap();
+            assert_eq!(
+                loading.native_load,
+                Some(NativeLoad {
+                    id,
+                    loading_uri: Some(uri().to_uri().into())
+                })
+            );
+            assert_eq!(loading.track_sequence, 0);
+        }
+        let started = snapshots.recv().await.unwrap();
+        assert_eq!(started.native_load.unwrap().id, 8);
+        assert_eq!(started.track_sequence, 1);
+        assert!(snapshots.recv().await.is_none());
     }
 
     #[test]

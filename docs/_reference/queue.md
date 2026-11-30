@@ -131,11 +131,13 @@ not consume a queue row or restore an older queue saved on this computer.
 
 4. **Next removes the top row right away.** If you start an album on this
    computer before the player confirms the skip, any other copies you
-   queued stay in place until they play.
+   queued stay in place until they play. A press of **Previous** that restarts
+   the current song also leaves the next queued song in place until it plays.
 
 5. **Playing a row from the queue skips to it.** The rows above it are
    skipped and removed, as if you had pressed Next down to it. The rows
-   below it stay, and the playlist keeps going afterwards.
+   below it stay, including further copies of the selected song, even when
+   an earlier copy was still loading. The playlist keeps going afterwards.
 
 6. **Starting a playlist or album keeps your songs.** The rows underneath
    change to the new collection; your songs stay under **Playing next**
@@ -162,7 +164,8 @@ not consume a queue row or restore an older queue saved on this computer.
    song, collection and receiver that playback confirmed. When you replay the
    same song from a different collection on this computer, the saved link
    changes once the player starts the new occurrence. A replacement that is
-   still loading keeps the previous song's position available for resume.
+   still loading keeps the previous song's position available for resume. An
+   audio output error during that load also preserves the confirmed collection.
 
    A song the playlist no longer holds, such as a recommendation that followed
    its end, plays on its own at its saved position, followed by your queued

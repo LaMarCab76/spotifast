@@ -36,7 +36,9 @@ fails to preload, Autoplay follows the last song the list could play.
 A manually queued copy that plays first leaves **Playing next** immediately,
 including when the view contains another copy of that song. If a manual
 row ahead of it was unavailable, the saved queue also reflects the copies
-Connect removed, so resuming preserves the remaining rows.
+Connect removed, so resuming preserves the remaining rows. Clearing the queue
+and adding the same song again creates a new entry. A delayed failure or
+playback report for the old copy leaves the new entry in place.
 On another device, the link follows the same song or a known next song from
 the view or queue, including consecutive queued copies and the song that
 follows them. Starting an unrelated song on that device clears the link
@@ -161,7 +163,9 @@ not consume a queue row or restore an older queue saved on this computer.
 
 6. **Starting a playlist or album keeps your songs.** The rows underneath
    change to the new collection; your songs stay under **Playing next**
-   and play before the collection continues. If you queue an album and then
+   and play before the collection continues. Starting a playable song from
+   the collection keeps that manual order, even if a queued song later
+   fails to preload. If you queue an album and then
    start it from the Library, its first song plays now and the separately
    queued album still follows. **Clear queue** removes those manual copies
    while keeping the playing album's remaining songs.

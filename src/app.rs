@@ -4548,12 +4548,17 @@ impl App {
     }
 
     fn handle_local(&mut self, mut state: LocalState) {
+        if state.queue_rows != self.local.queue_rows {
+            state.queue_rows.initialize(&self.manual_queue);
+            self.local.queue_rows = state.queue_rows.clone();
+        }
         if state.native_load != self.local.native_load
             && let Some(load) = &state.native_load
         {
             self.observe_local_queue_load(load, state.shuffle);
         }
-        let removed_manual_copies = std::mem::take(&mut state.removed_manual_copies);
+        let removed_manual_rows = std::mem::take(&mut state.removed_manual_rows);
+        state.removed_manual_copies = 0;
         let failed_load = state.failed_load_uri.take();
         let failure_effect = std::mem::take(&mut state.failure_effect);
         if self
@@ -4575,12 +4580,16 @@ impl App {
             && let Some(failed) = failed_load.as_deref()
             && failure_effect != LoadFailureEffect::Stop
         {
-            if removed_manual_copies > 0 && self.target() == Target::Local {
-                for _ in 0..removed_manual_copies {
-                    let Some(index) = self.manual_queue.iter().position(|row| row == failed) else {
-                        break;
-                    };
-                    self.remove_visible_manual_queue_row(index);
+            if !removed_manual_rows.is_empty() && self.target() == Target::Local {
+                for id in removed_manual_rows {
+                    if let Some(index) = state.queue_rows.index(id, failed)
+                        && self
+                            .manual_queue
+                            .get(index)
+                            .is_some_and(|row| row == failed)
+                    {
+                        self.remove_visible_manual_queue_row(index);
+                    }
                 }
             }
             // Each list owns its evidence. A replacement can fail while the
@@ -5231,6 +5240,7 @@ impl App {
             self.session_dirty = true;
             if now.local && self.resume_track.as_deref() == Some(now.uri.as_str()) {
                 for uri in queued {
+                    self.local.queue_rows.push(&uri);
                     self.manual_queue.push(uri.clone());
                     // Spotify's queue refuses local files; the engine
                     // queues them itself.
@@ -5251,6 +5261,11 @@ impl App {
         // consumed their rows; only an unrequested advance consumes one here.
         if !queue_already_updated && !repeating {
             let from_manual = now.local && self.local.queued_after_unavailable;
+            let manual_index = self
+                .local
+                .played_manual_row
+                .and_then(|id| self.local.queue_rows.index(id, &now.uri))
+                .filter(|&index| self.manual_queue.get(index) == Some(&now.uri));
             if let Loadable::Loaded(queue) = &mut self.queue {
                 let accounted = queue
                     .currently_playing
@@ -5260,9 +5275,18 @@ impl App {
                 if !accounted {
                     let index = if from_manual {
                         let len = Self::end_of_queued_rows(&queue.queue, &self.manual_queue);
-                        queue.queue[..len]
-                            .iter()
-                            .position(|item| item.uri() == now.uri)
+                        manual_index.and_then(|index| {
+                            let occurrence = self.manual_queue[..index]
+                                .iter()
+                                .filter(|row| **row == now.uri)
+                                .count();
+                            queue.queue[..len]
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, item)| item.uri() == now.uri)
+                                .nth(occurrence)
+                                .map(|(i, _)| i)
+                        })
                     } else {
                         queue
                             .queue
@@ -5276,7 +5300,7 @@ impl App {
                 }
             }
             if from_manual {
-                if let Some(index) = self.manual_queue.iter().position(|row| *row == now.uri) {
+                if let Some(index) = manual_index {
                     self.remove_manual_queue_row(index);
                 }
             } else {
@@ -8489,6 +8513,7 @@ impl App {
             self.session_dirty = true;
         }
         self.manual_queue.clear();
+        self.local.queue_rows.rewrite(&self.manual_queue);
         self.pending_queue_adds.clear();
         if !cleared.is_empty() {
             self.queue_cleared = Some((cleared, Instant::now()));
@@ -8641,7 +8666,8 @@ impl App {
     }
 
     fn remove_manual_queue_row(&mut self, index: usize) {
-        self.manual_queue.remove(index);
+        let uri = self.manual_queue.remove(index);
+        self.local.queue_rows.remove(index, &uri);
         self.pending_queue_adds.retain_mut(|addition| {
             if addition.manual_index == index {
                 return false;
@@ -11900,6 +11926,7 @@ impl App {
                     );
                 }
                 let shuffle_after = shuffle && load.shuffle.is_none() && !load.uris.is_empty();
+                self.local.queue_rows.initialize(&self.manual_queue);
                 self.backend.start_local(load, self.play_origin_serial);
                 if shuffle_after {
                     self.backend.player(PlayerCommand::Shuffle(true));
@@ -12953,6 +12980,7 @@ impl App {
     /// current order. librespot can only append to or clear a live queue,
     /// so a move or positional insert clears it and re-adds every song.
     fn resync_local_queue(&mut self) {
+        self.local.queue_rows.rewrite(&self.manual_queue);
         self.backend.player(PlayerCommand::ClearQueue);
         for uri in self.manual_queue.clone() {
             if engine_queues(&uri) {
@@ -13007,6 +13035,7 @@ impl App {
                 queue.queue.insert(at, item);
             }
         }
+        self.local.queue_rows.push(uri);
         self.manual_queue.push(uri.to_string());
         self.session_dirty = true;
     }
@@ -20192,6 +20221,7 @@ mod tests {
             app.manual_queue = vec![LIST_B.into()];
             let start = start_recovery_list(&mut app);
             for state in crate::player::replay_unavailable_start(
+                &app.manual_queue,
                 start,
                 LIST_A,
                 LIST_B,
@@ -20235,6 +20265,7 @@ mod tests {
             app.manual_queue = local.iter().map(|uri| uri.to_string()).collect();
             app.queue = loaded_queue(LIST_A, &[local, &[LIST_B, LIST_C]].concat());
             for state in crate::player::replay_unavailable_start(
+                &app.manual_queue,
                 start,
                 LIST_A,
                 LIST_B,
@@ -20254,6 +20285,53 @@ mod tests {
             assert_eq!(app.queued_rows_len(), expected.len());
             let (_, visible) = queue_uris(&app);
             assert_eq!(visible, [expected, &[LIST_B, LIST_C]].concat());
+        }
+    }
+
+    #[tokio::test]
+    async fn delayed_queue_reports_cannot_debit_a_clear_and_readd() {
+        let x = "spotify:track:000000000000000000000X";
+        for clear_before_play in [false, true] {
+            let mut app = test_app("delayed-native-queue-debit");
+            app.local_ready = true;
+            app.local.connected = true;
+            let start = start_recovery_list(&mut app);
+            app.manual_queue = vec![x.into(), LIST_B.into()];
+            app.queue = loaded_queue(LIST_A, &[x, LIST_B]);
+            let states = crate::player::replay_unavailable_start(
+                &app.manual_queue,
+                start,
+                LIST_A,
+                LIST_B,
+                &[x, LIST_B],
+                &[x],
+                &[],
+            )
+            .await;
+            let mut cleared = false;
+            for state in states {
+                let old_failure = state.failed_load_uri.as_deref() == Some(x);
+                if !cleared
+                    && (if clear_before_play {
+                        state.queued_after_unavailable
+                    } else {
+                        old_failure
+                    })
+                {
+                    app.clear_queue();
+                    app.show_queued_song(LIST_C, "new first row");
+                    app.show_queued_song(x, "new X");
+                    app.show_queued_song(LIST_B, "new B");
+                    cleared = true;
+                }
+                app.handle_local(state);
+            }
+            assert!(cleared);
+            app.save_session();
+            app.flush_files();
+            let saved = SessionState::load(&app.dirs.session_file());
+            assert_eq!(saved.last_added_queue, [LIST_C, x, LIST_B]);
+            assert_eq!(app.queued_rows_len(), 3);
         }
     }
 

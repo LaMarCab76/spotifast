@@ -19,7 +19,8 @@ even if a playback update omits the collection.
 If this computer cannot start a new selection, the queue returns to the
 collection of the song still playing. If that song finishes a filtered list,
 Autoplay can still use it to start recommendations. If nothing is playing,
-the link clears.
+the link clears. If the old list advances while the replacement is pending,
+its next song keeps the old collection even after the preview expires.
 When a collection does not specify a first song and a load fails, the
 preview lasts at most eight seconds from the start request. The player can
 still skip an unavailable item and continue the collection.
@@ -133,6 +134,8 @@ not consume a queue row or restore an older queue saved on this computer.
    computer before the player confirms the skip, any other copies you
    queued stay in place until they play. A press of **Previous** that restarts
    the current song also leaves the next queued song in place until it plays.
+   If you seek to the beginning and **Previous** returns to a song in your
+   history, any copy of that song you queued separately stays in place.
 
 5. **Playing a row from the queue skips to it.** The rows above it are
    skipped and removed, as if you had pressed Next down to it. The rows

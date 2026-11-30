@@ -2497,7 +2497,7 @@ impl Worker {
                                 && engine.carrying()
                                 && engine.keep_player().toggle() => {}
                         Some(engine) => {
-                            if let Err(error) = engine.command(command) {
+                            if let Err(error) = engine.command_with_origin(command, request) {
                                 self.emit(failure(format!("Playback error: {error}")));
                             }
                         }

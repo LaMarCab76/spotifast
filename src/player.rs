@@ -195,6 +195,13 @@ pub struct LocalState {
     pub error: Option<String>,
     /// Present only on the snapshot reporting a failed track load.
     pub failed_load_uri: Option<String>,
+    /// Latest Spotifast start enqueued on Spirc. Spirc does not return its native load ID.
+    pub submitted_start: Option<u64>,
+    /// Submission watermark at the beginning of the failed native play request.
+    /// An earlier watermark rules out a newer command; equality does not prove causation.
+    pub failure_watermark: Option<u64>,
+    /// Submission watermark when the native request for this track occurrence began.
+    pub occurrence_watermark: Option<u64>,
     pub seek_sequence: u64,
     /// The engine is fetching a track right now, even when the previous
     /// track's `playback` still reads `Playing` so its controls stay visible
@@ -880,11 +887,19 @@ impl Engine {
             PlaybackResume::Session(snapshot) => {
                 self.spirc.restore_playback(snapshot).map_err(Into::into)
             }
-            PlaybackResume::Track(spec) => self.send_command(PlayerCommand::Load(spec)),
+            PlaybackResume::Track(spec) => self.send_command(PlayerCommand::Load(spec), None),
         }
     }
 
     pub fn command(&self, command: PlayerCommand) -> Result<()> {
+        self.command_with_origin(command, None)
+    }
+
+    pub(crate) fn command_with_origin(
+        &self,
+        command: PlayerCommand,
+        origin_request: Option<u64>,
+    ) -> Result<()> {
         if matches!(command, PlayerCommand::Load(_) | PlayerCommand::Transfer) {
             // Something else chosen replaces the song a dropped session left.
             self.stop_carrying();
@@ -896,14 +911,14 @@ impl Engine {
         if interrupts_audio {
             self.audio.interrupt();
         }
-        let result = self.send_command(command);
+        let result = self.send_command(command, origin_request);
         if interrupts_audio && result.is_err() {
             self.audio.stopped();
         }
         result
     }
 
-    fn send_command(&self, command: PlayerCommand) -> Result<()> {
+    fn send_command(&self, command: PlayerCommand, origin_request: Option<u64>) -> Result<()> {
         let spirc = &self.spirc;
         match command {
             PlayerCommand::Toggle => spirc.play_pause()?,
@@ -953,8 +968,11 @@ impl Engine {
                 } else {
                     anyhow::bail!("nothing to play");
                 };
+                // Record the dispatch before the player event loop can publish a new request.
+                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 spirc.activate()?;
                 spirc.load(request)?;
+                state.submitted_start = origin_request;
             }
         }
         Ok(())
@@ -1119,12 +1137,19 @@ async fn run_events(
     audio: Arc<AudioControl>,
 ) {
     let mut play_request_id = None;
+    let mut request_boundary = None;
     while let Some(event) = events.recv().await {
         if let PlayerEvent::PlayRequestIdChanged {
             play_request_id: next,
         } = &event
         {
-            play_request_id = Some(*next);
+            if play_request_id != Some(*next) {
+                play_request_id = Some(*next);
+                request_boundary = state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .submitted_start;
+            }
             continue;
         }
         if let (Some(current), Some(incoming)) = (play_request_id, event.get_play_request_id())
@@ -1136,19 +1161,27 @@ async fn run_events(
         // Publish while holding the state lock, so the Connect watcher
         // and audio events reach the app in the order they updated it.
         let mut current = state.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(snapshot) = event_snapshot(&mut current, event) {
+        if let Some(snapshot) = event_snapshot(&mut current, event, request_boundary) {
             notify(EngineEvent::State(snapshot));
         }
     }
 }
 
-fn event_snapshot(state: &mut LocalState, event: PlayerEvent) -> Option<LocalState> {
+fn event_snapshot(
+    state: &mut LocalState,
+    event: PlayerEvent,
+    request_boundary: Option<u64>,
+) -> Option<LocalState> {
+    if matches!(event, PlayerEvent::TrackChanged { .. }) {
+        state.occurrence_watermark = request_boundary;
+    }
     let failed_load_uri = match &event {
         PlayerEvent::Unavailable { track_id, .. }
         | PlayerEvent::AudioKeyUnavailable { track_id, .. } => Some(track_id.to_uri()),
         _ => None,
     };
     (apply_event(state, event) || failed_load_uri.is_some()).then(|| LocalState {
+        failure_watermark: failed_load_uri.as_ref().and(request_boundary),
         failed_load_uri,
         ..state.clone()
     })
@@ -1996,8 +2029,10 @@ mod tests {
                     track_id: uri(),
                 }
             };
-            let snapshot = event_snapshot(&mut state, failed).expect("a load failure is published");
+            let snapshot =
+                event_snapshot(&mut state, failed, Some(17)).expect("a load failure is published");
             assert_eq!(snapshot.failed_load_uri, Some(uri().to_uri()));
+            assert_eq!(snapshot.failure_watermark, Some(17));
             assert!(
                 state.failed_load_uri.is_none(),
                 "later snapshots must not repeat the failure"
@@ -2048,6 +2083,64 @@ mod tests {
 
         assert!(state.connected, "the Spotify session is still usable");
         assert!(state.active_client.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_native_load_keeps_its_submission_boundary_when_a_new_command_arrives() {
+        let (send, events) = tokio::sync::mpsc::unbounded_channel();
+        let state = Arc::new(Mutex::new(LocalState {
+            submitted_start: Some(11),
+            ..Default::default()
+        }));
+        let (publish, mut snapshots) = tokio::sync::mpsc::unbounded_channel();
+        let notify: Notify = Arc::new(move |event| {
+            if let EngineEvent::State(snapshot) = event {
+                publish.send(snapshot).unwrap()
+            }
+        });
+        let task = tokio::spawn(run_events(
+            events,
+            Arc::clone(&state),
+            notify,
+            AudioControl::new(200),
+        ));
+        send.send(PlayerEvent::PlayRequestIdChanged { play_request_id: 7 })
+            .unwrap();
+        send.send(PlayerEvent::Loading {
+            play_request_id: 7,
+            track_id: uri(),
+            position_ms: 0,
+        })
+        .unwrap();
+        assert!(snapshots.recv().await.unwrap().loading);
+        state.lock().unwrap().submitted_start = Some(12);
+        send.send(PlayerEvent::TrackChanged {
+            audio_item: Box::new(interlude()),
+        })
+        .unwrap();
+        assert_eq!(
+            snapshots.recv().await.unwrap().occurrence_watermark,
+            Some(11)
+        );
+        send.send(PlayerEvent::Unavailable {
+            play_request_id: 7,
+            track_id: uri(),
+        })
+        .unwrap();
+        let first = snapshots.recv().await.unwrap();
+        assert_eq!(first.failure_watermark, Some(11));
+        send.send(PlayerEvent::PlayRequestIdChanged { play_request_id: 8 })
+            .unwrap();
+        send.send(PlayerEvent::AudioKeyUnavailable {
+            play_request_id: 8,
+            track_id: uri(),
+        })
+        .unwrap();
+        let second = snapshots.recv().await.unwrap();
+        assert_eq!(second.failure_watermark, Some(12));
+        assert_eq!(first.failed_load_uri, second.failed_load_uri);
+        drop(send);
+        task.await.unwrap();
     }
 
     #[test]

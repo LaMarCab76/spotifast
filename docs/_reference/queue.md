@@ -18,6 +18,9 @@ visible through pause and resume and while the same collection continues,
 even if a playback update omits the collection.
 If this computer cannot start a new selection, the queue returns to the
 collection of the song still playing. If nothing is playing, the link clears.
+When a collection does not specify a first song and a load fails, the
+preview lasts at most eight seconds from the start request. The player can
+still skip an unavailable item and continue the collection.
 On another device, the link follows the same song or a known next song from
 the view or queue. Starting an unrelated song on that device clears the
 link unless Spotify reports where the new song came from.

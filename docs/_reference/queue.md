@@ -22,8 +22,9 @@ When a collection does not specify a first song and a load fails, the
 preview lasts at most eight seconds from the start request. The player can
 still skip an unavailable item and continue the collection.
 On another device, the link follows the same song or a known next song from
-the view or queue, including a queued second copy of the playing song. Starting an unrelated song on that device clears the
-link unless Spotify reports where the new song came from.
+the view or queue, including consecutive queued copies and the song that
+follows them. Starting an unrelated song on that device clears the link
+unless Spotify reports where the new song came from.
 If a request to play the same song on its own loses its response and Spotify
 reports no collection, the queue hides the collection link. A later report
 that identifies the collection restores it.

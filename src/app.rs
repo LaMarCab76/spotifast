@@ -183,29 +183,47 @@ impl RemoteOrigin {
         let Some(current) = queue.currently_playing.as_ref().map(PlayableItem::uri) else {
             return;
         };
-        // The queue advances independently of the playback poll. If the
-        // same URI appears again, preserve earlier occurrences that playback
-        // can still report, including the copy at the start of the path.
-        let index = if let Some(index) = self.queue_path.iter().rposition(|uri| uri == current) {
-            index
+        // Consecutive copies have identical URIs. Observe the run and its first
+        // distinct successor together, so polling the same list again is idempotent.
+        let repeats = queue
+            .queue
+            .iter()
+            .take_while(|item| item.uri() == current)
+            .count();
+        let has_successor = repeats < queue.queue.len();
+        let prefix = &queue.queue[..repeats + usize::from(has_successor)];
+        let index = if let Some(last) = self.queue_path.iter().rposition(|uri| uri == current) {
+            // Prefer the later occurrence in A,B,A, but align repeated copies
+            // within that run instead of appending another copy on each poll.
+            let overlap = self.queue_path[..last]
+                .iter()
+                .rev()
+                .take(repeats)
+                .take_while(|uri| uri.as_str() == current)
+                .count();
+            last - overlap
         } else if current == playing {
             0
         } else {
             return;
         };
-        let next = queue.queue.first().map(PlayableItem::uri);
-        if self.queue_path.get(index + 1).map(String::as_str) == next {
+        let known = self.queue_path.get(index + 1..).unwrap_or_default();
+        if known
+            .iter()
+            .take(prefix.len())
+            .map(String::as_str)
+            .eq(prefix.iter().map(PlayableItem::uri))
+            && (has_successor || known.len() == prefix.len())
+        {
             return;
         }
-        // A change at an anchor invalidates every later step derived from it.
         self.queue_path.truncate(index + 1);
-        if let Some(next) = next
-            && next != current
-        {
+        if !prefix.is_empty() {
             if self.queue_path.is_empty() {
                 self.queue_path.push(current.to_owned());
             }
-            self.queue_path.push(next.to_owned());
+            self.queue_path
+                .extend(prefix.iter().map(|item| item.uri().to_owned()));
         }
     }
 }
@@ -4394,7 +4412,7 @@ impl App {
         if waiting_for_load
             && state.is_active()
             && !state.is_autoplaying()
-            && changed_song
+            && (changed_song || state.track_sequence != self.local.track_sequence)
             && let Some(uri) = active_uri
             && let Some(previous) = &mut self.confirmed_local_origin
             && previous.device == self.local_device_id
@@ -18121,6 +18139,147 @@ mod tests {
                 assert_eq!(app.now_playing_live().unwrap().uri, a);
             }
         }
+    }
+
+    #[test]
+    fn consecutive_queue_copies_keep_their_successor_across_identical_reads() {
+        let mut app = headless_app();
+        let a = "spotify:track:a";
+        let b = "spotify:track:b";
+        let p = "spotify:playlist:filtered";
+        app.selected_device = Some("speaker".into());
+        app.play_request_from(
+            PlayRequest::tracks(vec![a.into(), "spotify:track:c".into()]),
+            false,
+            Some(p.into()),
+        );
+        app.handle_api(ApiResponse::Remote {
+            action: RemoteAction::Start {
+                request: app.play_origin_serial,
+            },
+            result: Ok(()),
+        });
+        report_playback_origin(
+            &mut app,
+            Some(playback_origin_state("speaker", a, None, true)),
+        );
+        for _ in 0..3 {
+            let Loadable::Loaded(q) = loaded_queue(a, &[a, b]) else {
+                unreachable!()
+            };
+            app.handle_api(ApiResponse::Queue {
+                seq: app.queue_seq,
+                result: Ok(q),
+            });
+            assert_eq!(app.remote_context.as_ref().unwrap().queue_path, [a, a, b]);
+        }
+        for song in [a, b] {
+            report_playback_origin(
+                &mut app,
+                Some(playback_origin_state("speaker", song, None, true)),
+            );
+            assert_eq!(app.playing_context_uri().as_deref(), Some(p));
+        }
+    }
+
+    #[test]
+    fn saving_while_a_replacement_loads_keeps_the_paused_tracks_position() {
+        let mut app = test_app("resume-old-position-while-loading");
+        app.local_ready = true;
+        app.local_device_id = Some("local".into());
+        app.local.connected = true;
+        let playing = "spotify:track:14XWXWv5FoCbFzLksawpEe";
+        let incoming = "spotify:track:2L9M3x9RTHoJ313ajYr0dg";
+        let p = "spotify:playlist:playing";
+        app.play_request_from(
+            PlayRequest::tracks(vec![playing.into()]),
+            false,
+            Some(p.into()),
+        );
+        app.handle_local(LocalState {
+            connected: true,
+            playback: Playback::Paused,
+            occurrence_watermark: Some(app.play_origin_serial),
+            track_sequence: 1,
+            position_ms: 60_000,
+            track: Some(crate::player::LocalTrack {
+                uri: playing.into(),
+                duration_ms: 180_000,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        app.play_request_from(
+            PlayRequest::tracks(vec![incoming.into()]),
+            false,
+            Some("spotify:album:incoming".into()),
+        );
+        let mut state = app.local.clone();
+        crate::player::apply_event(
+            &mut state,
+            librespot_playback::player::PlayerEvent::Loading {
+                play_request_id: 8,
+                track_id: librespot_core::SpotifyUri::from_uri(incoming).unwrap(),
+                position_ms: 0,
+            },
+        );
+        app.handle_local(state);
+        app.save_session();
+        app.flush_files();
+        let saved = SessionState::load(&app.dirs.session_file());
+        assert_eq!(
+            (
+                saved.last_track.as_deref(),
+                saved.last_context.as_deref(),
+                saved.last_position_ms
+            ),
+            (Some(playing), Some(p), 60_000)
+        );
+    }
+
+    #[test]
+    fn a_delayed_same_song_advance_keeps_the_old_local_view_for_rollback() {
+        let mut app = test_app("duplicate-advance-rollback");
+        app.local_ready = true;
+        app.local.connected = true;
+        app.local_device_id = Some("local".into());
+        let a = "spotify:track:a";
+        let p = "spotify:playlist:old";
+        app.play_request_from(
+            PlayRequest::tracks(vec![a.into(), a.into()]),
+            false,
+            Some(p.into()),
+        );
+        let old = app.play_origin_serial;
+        let occurrence = |seq| LocalState {
+            occurrence_watermark: Some(old),
+            connected: true,
+            playback: Playback::Playing,
+            track_sequence: seq,
+            track: Some(crate::player::LocalTrack {
+                uri: a.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        app.handle_local(occurrence(1));
+        app.play_request_from(
+            PlayRequest::tracks(vec!["spotify:track:b".into()]),
+            false,
+            Some("spotify:album:new".into()),
+        );
+        app.handle_local(occurrence(2));
+        assert!(
+            app.assumed_context
+                .as_ref()
+                .unwrap()
+                .waiting_local_sequence
+                .is_some()
+        );
+        app.local_start_rejected(app.play_origin_serial, "refused".into());
+        assert_eq!(app.playing_context_uri().as_deref(), Some(p));
+        app.save_session();
+        assert_eq!(app.resume_context.as_deref(), Some(p));
     }
 
     #[test]

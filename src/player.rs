@@ -181,6 +181,8 @@ pub struct LocalState {
     /// The audio player and Connect state can report a track in either order.
     pub autoplay_track: Option<String>,
     pub position_ms: u32,
+    /// Offset from Loading for the incoming occurrence, until its metadata arrives.
+    pub pending_load_position_ms: Option<u32>,
     /// When `position_ms` was observed; `None` while not advancing.
     pub position_at: Option<Instant>,
     pub volume: u16,
@@ -197,10 +199,10 @@ pub struct LocalState {
     pub failed_load_uri: Option<String>,
     /// Latest Spotifast start enqueued on Spirc. Spirc does not return its native load ID.
     pub submitted_start: Option<u64>,
-    /// Submission watermark at the beginning of the failed native play request.
-    /// An earlier watermark rules out a newer command; equality does not prove causation.
+    /// Latest submission observed when reading the failed request's ID-change event.
+    /// An earlier watermark rules out a newer command. The reader can lag the producer.
     pub failure_watermark: Option<u64>,
-    /// Submission watermark when the native request for this track occurrence began.
+    /// Watermark observed while reading the native request-ID change for this occurrence.
     pub occurrence_watermark: Option<u64>,
     pub seek_sequence: u64,
     /// The engine is fetching a track right now, even when the previous
@@ -1007,6 +1009,7 @@ fn session_ended(state: &mut LocalState, shut_down: bool) {
     if shut_down || !matches!(state.playback, Playback::Playing | Playback::Paused) {
         state.playback = Playback::Stopped;
         state.loading = false;
+        state.pending_load_position_ms = None;
         state.position_at = None;
     }
 }
@@ -1145,10 +1148,9 @@ async fn run_events(
         {
             if play_request_id != Some(*next) {
                 play_request_id = Some(*next);
-                request_boundary = state
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .submitted_start;
+                let mut current = state.lock().unwrap_or_else(|p| p.into_inner());
+                request_boundary = current.submitted_start;
+                current.pending_load_position_ms = None;
             }
             continue;
         }
@@ -1206,28 +1208,34 @@ fn start_replay(state: &mut LocalState) -> bool {
     }
 }
 
-fn apply_event(state: &mut LocalState, event: PlayerEvent) -> bool {
+pub(crate) fn apply_event(state: &mut LocalState, event: PlayerEvent) -> bool {
     match event {
         PlayerEvent::Stopped { .. } => {
             let mut changed = set(&mut state.playback, Playback::Stopped);
             changed |= set(&mut state.loading, false);
+            state.pending_load_position_ms = None;
             changed |= set(&mut state.position_ms, 0);
             changed |= set(&mut state.position_at, None);
             changed
         }
         PlayerEvent::Loading { position_ms, .. } => {
+            // Loading can still display the old track. Freeze its position and
+            // keep the new offset for the occurrence that TrackChanged identifies.
+            let shown_position = if state.track.is_some() { state.position_now() } else { position_ms };
+            state.pending_load_position_ms = Some(position_ms);
             let mut changed = if state.playback == Playback::Stopped {
                 set(&mut state.playback, Playback::Loading)
             } else {
                 false
             };
             changed |= set(&mut state.loading, true);
-            changed |= set(&mut state.position_ms, position_ms);
+            changed |= set(&mut state.position_ms, shown_position);
             changed |= set(&mut state.position_at, None);
             changed |= set(&mut state.error, None);
             changed
         }
         PlayerEvent::Playing { position_ms, .. } => {
+            state.pending_load_position_ms = None;
             set(&mut state.playback, Playback::Playing);
             set(&mut state.position_ms, position_ms);
             state.position_at = Some(Instant::now());
@@ -1236,6 +1244,7 @@ fn apply_event(state: &mut LocalState, event: PlayerEvent) -> bool {
             true
         }
         PlayerEvent::Paused { position_ms, .. } => {
+            state.pending_load_position_ms = None;
             let mut changed = set(&mut state.playback, Playback::Paused);
             changed |= set(&mut state.loading, false);
             changed |= set(&mut state.position_ms, position_ms);
@@ -1259,6 +1268,10 @@ fn apply_event(state: &mut LocalState, event: PlayerEvent) -> bool {
             true
         }
         PlayerEvent::TrackChanged { audio_item } => {
+            if let Some(position) = state.pending_load_position_ms.take() {
+                state.position_ms = position;
+                state.position_at = None;
+            }
             let track = local_track(&audio_item);
             state.replay_pending = state
                 .track
@@ -1272,6 +1285,7 @@ fn apply_event(state: &mut LocalState, event: PlayerEvent) -> bool {
             true
         }
         PlayerEvent::Unavailable { track_id, .. } => {
+            state.pending_load_position_ms = None;
             // A failed load never reaches Playing, so nothing else would
             // turn the spinner off.
             let mut changed = set(
@@ -1285,6 +1299,7 @@ fn apply_event(state: &mut LocalState, event: PlayerEvent) -> bool {
             changed
         }
         PlayerEvent::AudioKeyUnavailable { .. } => {
+            state.pending_load_position_ms = None;
             let mut changed = set(&mut state.error, Some(AUDIO_KEY_REFUSED.into()));
             changed |= set(&mut state.loading, false);
             changed
@@ -1939,6 +1954,51 @@ mod tests {
         assert_eq!(state.position_now(), 5_000);
         state.playback = Playback::Playing;
         assert!(state.position_now() >= 7_000);
+    }
+
+    #[test]
+    fn a_loading_offset_belongs_to_the_replacement_track() {
+        let mut state = LocalState {
+            connected: true,
+            playback: Playback::Paused,
+            position_ms: 60_000,
+            track: Some(LocalTrack {
+                uri: "spotify:track:previous".into(),
+                duration_ms: 180_000,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        apply_event(
+            &mut state,
+            PlayerEvent::Loading {
+                play_request_id: 7,
+                track_id: uri(),
+                position_ms: 3_000,
+            },
+        );
+        let actual = state.interrupted().unwrap();
+        assert_eq!(
+            (actual.uri.as_str(), actual.position_ms),
+            ("spotify:track:previous", 60_000)
+        );
+        apply_event(
+            &mut state,
+            PlayerEvent::TrackChanged {
+                audio_item: Box::new(interlude()),
+            },
+        );
+        assert_eq!(state.track.as_ref().unwrap().uri, uri().to_uri());
+        assert_eq!(state.position_ms, 3_000);
+        apply_event(
+            &mut state,
+            PlayerEvent::Paused {
+                play_request_id: 7,
+                track_id: uri(),
+                position_ms: 9_000,
+            },
+        );
+        assert_eq!(state.position_ms, 9_000);
     }
 
     #[test]

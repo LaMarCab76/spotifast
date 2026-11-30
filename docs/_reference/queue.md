@@ -22,7 +22,7 @@ When a collection does not specify a first song and a load fails, the
 preview lasts at most eight seconds from the start request. The player can
 still skip an unavailable item and continue the collection.
 On another device, the link follows the same song or a known next song from
-the view or queue. Starting an unrelated song on that device clears the
+the view or queue, including a queued second copy of the playing song. Starting an unrelated song on that device clears the
 link unless Spotify reports where the new song came from.
 If a request to play the same song on its own loses its response and Spotify
 reports no collection, the queue hides the collection link. A later report
@@ -157,7 +157,8 @@ not consume a queue row or restore an older queue saved on this computer.
    If you close Spotifast while a song is still starting, it saves the last
    song, collection and receiver that playback confirmed. When you replay the
    same song from a different collection on this computer, the saved link
-   changes once the player starts the new occurrence.
+   changes once the player starts the new occurrence. A replacement that is
+   still loading keeps the previous song's position available for resume.
 
    A song the playlist no longer holds, such as a recommendation that followed
    its end, plays on its own at its saved position, followed by your queued

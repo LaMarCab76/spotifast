@@ -1377,6 +1377,8 @@ pub enum Action {
     FollowLyrics,
     PauseLyricsFollow,
     RetryLyrics,
+    /// Load lyrics for a newly visible mini player through the existing backend.
+    RequestLyrics,
     ToggleDevicesPopup,
     /// Ask GitHub for the latest release and report the result to the user.
     CheckForUpdates,
@@ -1492,6 +1494,8 @@ pub enum Action {
     CloseWindow,
     /// Roll the main window up to its title bar, or down again.
     ToggleWinampShade,
+    /// Switch the mini player clock between elapsed and remaining time.
+    ToggleWinampTimeRemaining,
     /// Open or close the MilkDrop window.
     ToggleWinampMilkdrop,
     /// Move the MilkDrop picture in the skinned window on or back a preset.

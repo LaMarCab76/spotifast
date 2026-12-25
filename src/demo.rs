@@ -1754,6 +1754,28 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
                     app.winamp.demo_sounding = true;
                 }
             }
+            surface if surface.starts_with("skin-scale=") => {
+                if let Ok(scale) = surface["skin-scale=".len()..].parse::<u8>() {
+                    app.settings.skin_scale = Some(scale.clamp(1, crate::winamp::MAX_SCALE as u8));
+                }
+            }
+            "bento-details" => {
+                play_here(app);
+                app.local.playback = crate::player::Playback::Playing;
+                app.local.position_ms = 83_000;
+                app.local.position_at = None;
+                app.local.inferred_quality = Some(crate::player::quality::InferredQuality {
+                    uri: app.local.track.as_ref().unwrap().uri.clone(),
+                    sequence: app.local.track_sequence,
+                    format: crate::player::quality::InferredFormat {
+                        codec: "Vorbis",
+                        kbps: 320,
+                    },
+                    confirmed: true,
+                });
+                app.lyrics_uri = app.now_playing().map(|now| now.uri);
+                app.lyrics = Loadable::Loaded(Some(sample_lyrics()));
+            }
             // MilkDrop with something to answer, beside a skin: give it
             // after the skin, whose window the Winamp frame then opens from.
             "milkdrop-framed" => {
@@ -8221,6 +8243,408 @@ mod tests {
             app.frame_ui(ui);
         });
         output.textures_delta.clear();
+    }
+
+    /// A classic skin opts into the current cover without taking the time's
+    /// space or retaining another song's artwork. Legacy and shaded skins
+    /// retain their original display.
+    #[cfg(feature = "demo")]
+    #[test]
+    fn classic_skin_artwork_tracks_the_song_without_changing_other_skins() {
+        let (ctx, mut app) = accessible_app("classic-artwork");
+        app.backend.set_offline(true);
+        apply_flags(&mut app, None, Some("winamp"));
+        play_here(&mut app);
+        app.local.playback = crate::player::Playback::Playing;
+        egui_extras::install_image_loaders(&ctx);
+        let png = |width, height, color| {
+            let image = image::RgbImage::from_pixel(width, height, image::Rgb(color));
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+            bytes.into_inner()
+        };
+        let uris = ["bytes://classic-cover-a.png", "bytes://classic-cover-b.png"];
+        let textures = uris.map(|uri| {
+            ctx.include_bytes(uri, png(32, 32, [100, 150, 200]));
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if let egui::load::TexturePoll::Ready { texture } = egui::Image::new(uri)
+                    .texture_options(crate::images::COVER_TEXTURE)
+                    .load_for_size(&ctx, egui::vec2(32.0, 32.0))
+                    .unwrap()
+                {
+                    break texture.id;
+                }
+                assert!(
+                    std::time::Instant::now() < until,
+                    "the in-memory cover loads"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        });
+        let archive = crate::skin::zip::write(&[
+            ("main.png", &png(275, 116, [8, 8, 8]), true),
+            ("spotifast.json", br#"{"artwork":true}"#, true),
+        ]);
+        let skin = Arc::new(crate::skin::Skin::from_archive("artwork", &archive).unwrap());
+        app.winamp.wear(Some("artwork".into()), skin);
+        app.local.track.as_mut().unwrap().art_url = Some(uris[0].into());
+        assert_eq!(app.now_playing().unwrap().art_url.as_deref(), Some(uris[0]));
+        let draw = |app: &mut App| {
+            let size = crate::ui::winamp::initial_size(&app.settings, &app.winamp.skin);
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    time: Some(0.0),
+                    ..Default::default()
+                },
+                |ui| crate::ui::winamp::show(app, ui),
+            );
+            output.textures_delta.clear();
+            output
+        };
+        let bounds = |output: &egui::FullOutput, texture| {
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(rect)
+                        if rect
+                            .brush
+                            .as_ref()
+                            .is_some_and(|brush| brush.fill_texture_id == texture) =>
+                    {
+                        Some(rect.rect)
+                    }
+                    egui::Shape::Mesh(mesh) if mesh.texture_id == texture => {
+                        Some(mesh.vertices.iter().fold(egui::Rect::NOTHING, |rect, v| {
+                            rect.union(egui::Rect::from_min_max(v.pos, v.pos))
+                        }))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        for scale in [1, 2, 3, 4] {
+            app.settings.skin_scale = Some(scale);
+            app.winamp.time_remaining = false;
+            draw(&mut app);
+            let output = draw(&mut app);
+            let unit = scale as f32;
+            assert_eq!(
+                bounds(&output, textures[0]),
+                vec![egui::Rect::from_min_size(
+                    egui::pos2(10.0, 23.0) * unit,
+                    egui::vec2(42.0, 42.0) * unit,
+                )]
+            );
+            let time_box = egui::Rect::from_min_size(
+                egui::pos2(10.0, 68.0) * unit,
+                egui::vec2(95.0, 16.0) * unit,
+            );
+            let clock_bounds = |output: &egui::FullOutput| {
+                output
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Mesh(mesh)
+                            if mesh.texture_id == egui::TextureId::default()
+                                && !mesh.vertices.is_empty() =>
+                        {
+                            let rect = mesh.vertices.iter().fold(egui::Rect::NOTHING, |rect, v| {
+                                rect.union(egui::Rect::from_min_max(v.pos, v.pos))
+                            });
+                            time_box.contains_rect(rect).then_some(rect)
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let digits = clock_bounds(&output);
+            assert_eq!(digits.len(), 5);
+            assert!(
+                digits.iter().all(|rect| time_box.contains_rect(*rect)),
+                "the skin’s own digit geometry stays below cover"
+            );
+            app.winamp.time_remaining = true;
+            let remaining = draw(&mut app);
+            assert!(
+                clock_bounds(&remaining)
+                    .iter()
+                    .all(|rect| time_box.contains_rect(*rect))
+            );
+            assert_eq!(
+                bounds(&draw(&mut app), textures[0]),
+                bounds(&output, textures[0])
+            );
+        }
+        let click = |app: &mut App, point| {
+            let size = crate::ui::winamp::initial_size(&app.settings, &app.winamp.skin);
+            let pointer = |pressed| egui::Event::PointerButton {
+                pos: point,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    time: Some(0.0),
+                    events: vec![
+                        egui::Event::PointerMoved(point),
+                        pointer(true),
+                        pointer(false),
+                    ],
+                    ..Default::default()
+                },
+                |ui| crate::ui::winamp::show(app, ui),
+            );
+            output.textures_delta.clear();
+        };
+        let remaining = app.winamp.time_remaining;
+        click(&mut app, egui::pos2(40.0, 44.0) * 4.0);
+        assert_eq!(
+            app.winamp.time_remaining, remaining,
+            "the cover is not the clock's hit target"
+        );
+        click(&mut app, egui::pos2(45.0, 75.0) * 4.0);
+        assert!(
+            app.actions
+                .iter()
+                .any(|action| matches!(action, Action::ToggleWinampTimeRemaining)),
+            "the moved clock emits its deferred toggle"
+        );
+        assert_eq!(
+            app.winamp.time_remaining, remaining,
+            "drawing does not mutate the clock state"
+        );
+        app.actions.clear();
+        click(&mut app, egui::pos2(55.0, 95.0) * 4.0);
+        assert!(
+            app.actions
+                .iter()
+                .any(|action| matches!(action, Action::CycleVisualiser)),
+            "the moved visualizer remains clickable"
+        );
+        app.actions.clear();
+        let extended = crate::skin::zip::write(&[
+            ("main.png", &png(275, 116, [8, 8, 8]), true),
+            ("spotifast.json", br#"{"artwork":true}"#, true),
+            ("nums_ex.png", &png(108, 13, [100, 150, 200]), true),
+        ]);
+        app.winamp.wear(
+            Some("extended".into()),
+            Arc::new(crate::skin::Skin::from_archive("extended", &extended).unwrap()),
+        );
+        app.winamp.time_remaining = true;
+        let output = draw(&mut app);
+        let nums = app.winamp.textures(&ctx)[&crate::skin::Sheet::NumsEx];
+        assert!(
+            bounds(&output, nums).is_empty(),
+            "expanded clocks reconstruct the skin glyphs without resampling their textures"
+        );
+        app.local.playback = crate::player::Playback::Paused;
+        assert_eq!(bounds(&draw(&mut app), textures[0]).len(), 1);
+        app.local.track.as_mut().unwrap().art_url = Some(uris[1].into());
+        let changed = draw(&mut app);
+        assert!(bounds(&changed, textures[0]).is_empty());
+        assert_eq!(bounds(&changed, textures[1]).len(), 1);
+        app.local.track.as_mut().unwrap().art_url = None;
+        app.local.track.as_mut().unwrap().uri = "spotify:track:no-cover".into();
+        assert!(app.now_playing().unwrap().art_url.is_none());
+        assert!(bounds(&draw(&mut app), textures[1]).is_empty());
+        assert_eq!(
+            crate::ui::winamp::initial_size(&app.settings, &app.winamp.skin),
+            egui::vec2(275.0, 156.0) * 4.0
+        );
+        app.local.track.as_mut().unwrap().art_url = Some(uris[1].into());
+        app.settings.winamp_shaded = true;
+        assert!(bounds(&draw(&mut app), textures[1]).is_empty());
+        app.settings.winamp_shaded = false;
+        app.winamp.wear(None, crate::skin::Skin::builtin());
+        assert!(bounds(&draw(&mut app), textures[1]).is_empty());
+        let mut shaped = crate::skin::Skin::from_archive("shaped", &archive).unwrap();
+        shaped.regions.normal = Some(crate::skin::Mask::from_polygons(
+            275,
+            116,
+            &[vec![(0, 0), (30, 0), (30, 116), (0, 116)]],
+        ));
+        app.winamp.wear(Some("shaped".into()), Arc::new(shaped));
+        assert!(
+            bounds(&draw(&mut app), textures[1]).is_empty(),
+            "art cannot fill a hole in the window"
+        );
+        app.backend.shutdown();
+    }
+
+    #[cfg(feature = "demo")]
+    #[test]
+    fn expanded_mini_shows_only_current_timed_lyrics_and_complete_quality() {
+        let (ctx, mut app) = accessible_app("bento-current-details");
+        app.backend.set_offline(true);
+        apply_flags(&mut app, None, Some("winamp"));
+        play_here(&mut app);
+        app.local.playback = crate::player::Playback::Playing;
+        app.local.position_ms = 50_000;
+        let image = image::RgbImage::from_pixel(275, 116, image::Rgb([8, 8, 8]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let archive = crate::skin::zip::write(&[
+            ("main.png", bytes.get_ref(), true),
+            ("spotifast.json", br#"{"artwork":true}"#, true),
+        ]);
+        app.winamp.wear(
+            Some("details".into()),
+            Arc::new(crate::skin::Skin::from_archive("details", &archive).unwrap()),
+        );
+        app.settings.skin_scale = Some(2);
+        app.lyrics_uri = app.now_playing().map(|now| now.uri);
+        app.lyrics = Loadable::Loaded(Some(sample_lyrics()));
+        app.local.inferred_quality = Some(crate::player::quality::InferredQuality {
+            uri: app.local.track.as_ref().unwrap().uri.clone(),
+            sequence: app.local.track_sequence,
+            format: crate::player::quality::InferredFormat {
+                codec: "MP3",
+                kbps: 256,
+            },
+            confirmed: true,
+        });
+        let draw = |app: &mut App, mini: bool, width: f32| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 700.0),
+                    )),
+                    time: Some(0.0),
+                    ..Default::default()
+                },
+                |ui| {
+                    if mini {
+                        crate::ui::winamp::show(app, ui);
+                    } else {
+                        crate::ui::player_bar::show(app, ui);
+                    }
+                },
+            );
+            output.textures_delta.clear();
+            output
+        };
+        let texts = |output: &egui::FullOutput| {
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let output = draw(&mut app, true, 550.0);
+        let text = texts(&output);
+        assert!(
+            text.iter()
+                .any(|t| t == "Every window holding someone's evening")
+        );
+        assert!(text.iter().any(|t| t == "MP3 256 kbps (inferred)"));
+        for id in [
+            "clutter-o",
+            "clutter-a",
+            "clutter-i",
+            "clutter-d",
+            "clutter-v",
+        ] {
+            assert!(
+                ctx.read_response(egui::Id::new(("winamp", id))).is_none(),
+                "no hidden {id} target"
+            );
+        }
+        app.local.position_ms = 39_000;
+        assert!(
+            !texts(&draw(&mut app, true, 550.0))
+                .iter()
+                .any(|t| t.contains("Every window"))
+        );
+        app.local.position_ms = 50_000;
+        app.local.loading = true;
+        let hidden = texts(&draw(&mut app, true, 550.0));
+        assert!(
+            !hidden
+                .iter()
+                .any(|t| t.contains("Every window") || t.contains("inferred"))
+        );
+        app.local.loading = false;
+        app.local.playback = crate::player::Playback::Paused;
+        assert!(
+            texts(&draw(&mut app, true, 550.0))
+                .iter()
+                .any(|t| t.contains("Every window"))
+        );
+        app.lyrics_uri = Some("spotify:track:stale".into());
+        assert!(
+            !texts(&draw(&mut app, true, 550.0))
+                .iter()
+                .any(|t| t.contains("Every window"))
+        );
+        app.lyrics_uri = app.now_playing().map(|now| now.uri);
+        app.lyrics = Loadable::Loaded(Some(crate::lyrics::Lyrics {
+            lines: vec![crate::lyrics::Line {
+                at_ms: Some(0),
+                text: "مرحبا بالعالم هذه كلمات طويلة جدا تتبع الأغنية وتبقى داخل المساحة الجديدة"
+                    .into(),
+            }],
+            synced: true,
+            ..Default::default()
+        }));
+        let output = draw(&mut app, true, 550.0);
+        let band =
+            egui::Rect::from_min_size(egui::pos2(111.0, 73.0) * 2.0, egui::vec2(154.0, 34.0) * 2.0);
+        let mut found = false;
+        for shape in &output.shapes {
+            if let egui::Shape::Text(t) = &shape.shape
+                && crate::bidi::has_rtl(&t.galley.job.text)
+            {
+                found = true;
+                assert!(t.galley.rows.len() <= 2);
+                assert!(band.contains_rect(shape.clip_rect));
+            }
+        }
+        assert!(found, "RTL words are laid out in the lyric band");
+        app.lyrics = Loadable::Failed("not available".into());
+        app.actions.clear();
+        draw(&mut app, true, 550.0);
+        assert!(
+            !app.actions
+                .iter()
+                .any(|a| matches!(a, Action::RequestLyrics)),
+            "failed lyrics do not retry every frame"
+        );
+        for mode in [
+            crate::settings::InterfaceLayout::Classic,
+            crate::settings::InterfaceLayout::Spotify,
+        ] {
+            app.settings.interface_layout = mode;
+            for width in [460.0, 1100.0] {
+                draw(&mut app, false, width);
+                let shown = texts(&draw(&mut app, false, width));
+                let indicators: Vec<_> = shown.iter().filter(|t| t.contains("kbps")).collect();
+                assert!(
+                    indicators
+                        .iter()
+                        .all(|t| t.as_str() == "MP3 256 kbps (inferred)")
+                );
+                if width == 1100.0 {
+                    assert_eq!(indicators.len(), 1);
+                }
+            }
+        }
+        app.local.error = Some("sink error".into());
+        assert!(
+            !texts(&draw(&mut app, false, 1100.0))
+                .iter()
+                .any(|t| t.contains("inferred"))
+        );
+        app.backend.shutdown();
     }
 
     /// The rolled-up player keeps the real analyser, its repaint cadence,

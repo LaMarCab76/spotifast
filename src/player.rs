@@ -40,6 +40,8 @@ use librespot_playback::{
 use librespot_protocol::connect::{Cluster, ClusterUpdate};
 use sha1::{Digest, Sha1};
 
+pub mod quality;
+
 use crate::api::models::ArtistRef;
 use crate::sink::{AudioControl, DeviceHook, ErrorHook, RodioSink};
 use crate::vis::{AudioTap, Tapped};
@@ -194,6 +196,8 @@ pub struct LocalState {
     pub loading: bool,
     /// A newly loaded track, including another play of the same URI.
     pub track_sequence: u64,
+    /// Nominal codec/bitrate inferred by the Player that loaded this occurrence.
+    pub inferred_quality: Option<quality::InferredQuality>,
     /// Another play of the same track started, and its start position has
     /// not arrived yet. The track looks unchanged, so the `Playing` or
     /// `Paused` that brings the position counts as a seek for media
@@ -670,6 +674,7 @@ impl Engine {
             Arc::clone(&state),
             Arc::clone(notify),
             Arc::clone(&audio),
+            config.bitrate(),
         ));
         Ok((player, mixer, state, audio))
     }
@@ -1000,6 +1005,7 @@ fn sink_builder(
         let snapshot = {
             let mut current = state.lock().unwrap_or_else(|p| p.into_inner());
             current.error = Some(message);
+            current.inferred_quality = None;
             current.clone()
         };
         notify(EngineEvent::State(snapshot));
@@ -1065,6 +1071,7 @@ async fn run_events(
     state: Arc<Mutex<LocalState>>,
     notify: Notify,
     audio: Arc<AudioControl>,
+    bitrate: Bitrate,
 ) {
     let mut play_request_id = None;
     while let Some(event) = events.recv().await {
@@ -1083,7 +1090,7 @@ async fn run_events(
         audio.handle_player_event(&event);
         let snapshot = {
             let mut current = state.lock().unwrap_or_else(|p| p.into_inner());
-            if apply_event(&mut current, event) {
+            if apply_event(&mut current, event, bitrate) {
                 Some(current.clone())
             } else {
                 None
@@ -1114,16 +1121,18 @@ fn start_replay(state: &mut LocalState) -> bool {
     }
 }
 
-fn apply_event(state: &mut LocalState, event: PlayerEvent) -> bool {
+fn apply_event(state: &mut LocalState, event: PlayerEvent, bitrate: Bitrate) -> bool {
     match event {
         PlayerEvent::Stopped { .. } => {
+            let quality_changed = state.inferred_quality.take().is_some();
             let mut changed = set(&mut state.playback, Playback::Stopped);
             changed |= set(&mut state.loading, false);
             changed |= set(&mut state.position_ms, 0);
             changed |= set(&mut state.position_at, None);
-            changed
+            changed | quality_changed
         }
         PlayerEvent::Loading { position_ms, .. } => {
+            let quality_changed = state.inferred_quality.take().is_some();
             let mut changed = if state.playback == Playback::Stopped {
                 set(&mut state.playback, Playback::Loading)
             } else {
@@ -1133,9 +1142,12 @@ fn apply_event(state: &mut LocalState, event: PlayerEvent) -> bool {
             changed |= set(&mut state.position_ms, position_ms);
             changed |= set(&mut state.position_at, None);
             changed |= set(&mut state.error, None);
-            changed
+            changed | quality_changed
         }
         PlayerEvent::Playing { position_ms, .. } => {
+            if let Some(quality) = &mut state.inferred_quality {
+                quality.confirmed = true;
+            }
             set(&mut state.playback, Playback::Playing);
             set(&mut state.position_ms, position_ms);
             state.position_at = Some(Instant::now());
@@ -1144,11 +1156,15 @@ fn apply_event(state: &mut LocalState, event: PlayerEvent) -> bool {
             true
         }
         PlayerEvent::Paused { position_ms, .. } => {
+            let quality_changed = state
+                .inferred_quality
+                .as_mut()
+                .is_some_and(|quality| set(&mut quality.confirmed, true));
             let mut changed = set(&mut state.playback, Playback::Paused);
             changed |= set(&mut state.loading, false);
             changed |= set(&mut state.position_ms, position_ms);
             changed |= set(&mut state.position_at, None);
-            changed | start_replay(state)
+            changed | quality_changed | start_replay(state)
         }
         PlayerEvent::PositionCorrection { position_ms, .. }
         | PlayerEvent::PositionChanged { position_ms, .. } => {
@@ -1177,9 +1193,18 @@ fn apply_event(state: &mut LocalState, event: PlayerEvent) -> bool {
             // librespot emits this when a loaded track starts, including a
             // repeat whose URI and metadata are identical to the previous play.
             state.track_sequence = state.track_sequence.wrapping_add(1);
+            state.inferred_quality = quality::infer(&audio_item, bitrate).map(|format| {
+                quality::InferredQuality {
+                    uri: state.track.as_ref().unwrap().uri.clone(),
+                    sequence: state.track_sequence,
+                    format,
+                    confirmed: false,
+                }
+            });
             true
         }
         PlayerEvent::Unavailable { track_id, .. } => {
+            let quality_changed = state.inferred_quality.take().is_some();
             // A failed load never reaches Playing, so nothing else would
             // turn the spinner off.
             let mut changed = set(
@@ -1190,12 +1215,13 @@ fn apply_event(state: &mut LocalState, event: PlayerEvent) -> bool {
                 )),
             );
             changed |= set(&mut state.loading, false);
-            changed
+            changed | quality_changed
         }
         PlayerEvent::AudioKeyUnavailable { .. } => {
+            let quality_changed = state.inferred_quality.take().is_some();
             let mut changed = set(&mut state.error, Some(AUDIO_KEY_REFUSED.into()));
             changed |= set(&mut state.loading, false);
-            changed
+            changed | quality_changed
         }
         PlayerEvent::VolumeChanged { volume } => set(&mut state.volume, volume),
         PlayerEvent::SessionConnected { user_name, .. } => {
@@ -1433,6 +1459,10 @@ fn read_lyrics(bytes: &[u8]) -> (Option<serde_json::Value>, String) {
 
 #[cfg(test)]
 mod tests {
+    fn apply_event(state: &mut super::LocalState, event: super::PlayerEvent) -> bool {
+        super::apply_event(state, event, super::Bitrate::Bitrate320)
+    }
+
     #[test]
     fn loading_another_song_keeps_repeat_with_or_without_shuffle() {
         for shuffle in [None, Some(false), Some(true)] {
@@ -1733,6 +1763,85 @@ mod tests {
                 disc_number: 1,
             },
         }
+    }
+
+    #[test]
+    fn inferred_quality_follows_the_loaded_occurrence_and_confirmation() {
+        use librespot_metadata::audio::AudioFileFormat as Format;
+        let mut item = interlude();
+        item.files.insert(Format::MP3_256, FileId([1; 20]));
+        item.files.insert(Format::OGG_VORBIS_160, FileId([2; 20]));
+        let mut state = LocalState::default();
+        for sequence in [1, 2] {
+            super::apply_event(
+                &mut state,
+                PlayerEvent::TrackChanged {
+                    audio_item: Box::new(item.clone()),
+                },
+                Bitrate::Bitrate320,
+            );
+            let quality = state.inferred_quality.as_ref().unwrap();
+            assert_eq!(quality.sequence, sequence);
+            assert_eq!(quality.uri, item.uri);
+            assert_eq!(
+                quality.format,
+                quality::InferredFormat {
+                    codec: "MP3",
+                    kbps: 256
+                }
+            );
+            assert!(
+                !quality.confirmed,
+                "TrackChanged alone has no new start position"
+            );
+            apply_event(
+                &mut state,
+                PlayerEvent::Playing {
+                    play_request_id: sequence,
+                    track_id: uri(),
+                    position_ms: 0,
+                },
+            );
+            assert!(state.inferred_quality.as_ref().unwrap().confirmed);
+        }
+        let evidence = state.inferred_quality.clone();
+        for event in [
+            PlayerEvent::Loading {
+                play_request_id: 3,
+                track_id: uri(),
+                position_ms: 0,
+            },
+            PlayerEvent::Stopped {
+                play_request_id: 3,
+                track_id: uri(),
+            },
+            PlayerEvent::Unavailable {
+                play_request_id: 3,
+                track_id: uri(),
+            },
+            PlayerEvent::AudioKeyUnavailable {
+                play_request_id: 3,
+                track_id: uri(),
+            },
+        ] {
+            state.inferred_quality = evidence.clone();
+            apply_event(&mut state, event);
+            assert!(state.inferred_quality.is_none());
+        }
+        super::apply_event(
+            &mut state,
+            PlayerEvent::TrackChanged {
+                audio_item: Box::new(item),
+            },
+            Bitrate::Bitrate160,
+        );
+        assert_eq!(
+            state.inferred_quality.unwrap().format,
+            quality::InferredFormat {
+                codec: "Vorbis",
+                kbps: 160
+            }
+        );
     }
 
     #[test]

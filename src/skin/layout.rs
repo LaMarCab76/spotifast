@@ -29,6 +29,32 @@ impl Area {
 
 pub const WINDOW_WIDTH: u32 = 275;
 pub const WINDOW_HEIGHT: u32 = 116;
+/// Extra room for the clock and analyser under a full-height cover.
+pub const ARTWORK_EXTRA_HEIGHT: u32 = 40;
+pub const ARTWORK_WINDOW_HEIGHT: u32 = WINDOW_HEIGHT + ARTWORK_EXTRA_HEIGHT;
+
+/// Only the seek and transport rows move. The right-hand sliders stay above
+/// the new lyrics band. Use this for both drawing and pointer rectangles.
+pub const fn main_area(mut area: Area, artwork: bool) -> Area {
+    if artwork && area.y >= 72 {
+        area.y += ARTWORK_EXTRA_HEIGHT;
+    }
+    area
+}
+
+/// The background and its mask share this insertion, preserving every old
+/// pixel below the cut. The two columns grow at different blank rows so the
+/// left display's lower border moves down without moving the right sliders.
+pub const fn artwork_source_y(x: u32, y: u32) -> u32 {
+    let cut = if x < 107 { 65 } else { 72 };
+    if y < cut {
+        y
+    } else if y < cut + ARTWORK_EXTRA_HEIGHT {
+        cut - 1
+    } else {
+        y - ARTWORK_EXTRA_HEIGHT
+    }
+}
 /// The window's height in shade mode, when only the title bar shows.
 pub const SHADE_HEIGHT: u32 = 14;
 
@@ -54,6 +80,13 @@ areas! {
     CLUTTER_V = (10, 55, 8, 7);
     WORK_INDICATOR = (24, 28, 3, 9);
     STATUS = (26, 28, 9, 9);
+    /// Artwork variants replace the clutter strip and grow the display down.
+    ARTWORK_DISPLAY = (10, 23, 95, 82);
+    ARTWORK = (10, 23, 42, 42);
+    ARTWORK_TIME = (10, 68, 95, 16);
+    ARTWORK_VISUALIZER = (10, 88, 95, 16);
+    ARTWORK_LYRICS = (111, 73, 154, 34);
+    QUALITY = (111, 42, 98, 8);
     /// The minus sign when the skin has `nums_ex`: a full digit cell.
     MINUS_EX = (36, 26, 9, 13);
     /// The minus sign borrowed from the digit sheet: one row of pixels.
@@ -82,6 +115,23 @@ areas! {
     SHUFFLE = (164, 89, 47, 15);
     REPEAT = (210, 89, 28, 15);
     ABOUT = (253, 91, 13, 15);
+}
+
+/// The original digit cells below the cover. The sign always owns its
+/// column, so switching elapsed/remaining never moves the numbers.
+pub fn artwork_clock_cells(seconds: u32, remaining: bool) -> Vec<(char, Area)> {
+    let y = ARTWORK_TIME.y + 1;
+    let mut cells = Vec::new();
+    if remaining {
+        cells.push(('-', Area::new(ARTWORK_TIME.x, y, 9, 13)));
+    }
+    let mut x = ARTWORK_TIME.x + 11;
+    for glyph in format!("{:02}:{:02}", seconds / 60, seconds % 60).chars() {
+        let width = if glyph == ':' { 3 } else { 9 };
+        cells.push((glyph, Area::new(x, y, width, 13)));
+        x += width + 2;
+    }
+    cells
 }
 
 /// The playlist window, below the main one. Its height is whatever the
@@ -172,10 +222,61 @@ mod tests {
 
     #[test]
     fn every_control_fits_inside_the_window() {
-        for (name, area) in ALL {
+        for (name, area) in ALL.iter().filter(|(name, _)| !name.starts_with("ARTWORK")) {
             assert!(
                 area.x + area.width <= WINDOW_WIDTH && area.y + area.height <= WINDOW_HEIGHT,
                 "{name} leaves the window"
+            );
+        }
+    }
+
+    #[test]
+    fn expanded_display_and_controls_fit_without_overlap() {
+        const {
+            assert!(ARTWORK.width == ARTWORK.height);
+            assert!(ARTWORK.y + ARTWORK.height < ARTWORK_TIME.y);
+            assert!(ARTWORK_TIME.y + ARTWORK_TIME.height <= ARTWORK_VISUALIZER.y);
+            assert!(
+                ARTWORK_VISUALIZER.y + ARTWORK_VISUALIZER.height
+                    < POSITION.y + ARTWORK_EXTRA_HEIGHT
+            );
+            assert!(ARTWORK_TIME.x + ARTWORK_TIME.width < VOLUME.x);
+            assert!(ARTWORK_LYRICS.y >= VOLUME.y + VOLUME.height);
+            assert!(ARTWORK_LYRICS.y + ARTWORK_LYRICS.height < POSITION.y + ARTWORK_EXTRA_HEIGHT);
+        }
+        for (name, raw) in ALL {
+            let area = if name.starts_with("ARTWORK") {
+                *raw
+            } else {
+                main_area(*raw, true)
+            };
+            assert!(
+                area.x + area.width <= WINDOW_WIDTH
+                    && area.y + area.height <= ARTWORK_WINDOW_HEIGHT,
+                "{name}"
+            );
+        }
+        assert_eq!(main_area(POSITION, true).y, 112);
+        assert_eq!(main_area(PLAY, true).y, 128);
+        assert_eq!(main_area(VOLUME, true), VOLUME);
+    }
+
+    #[test]
+    fn clock_sign_has_a_fixed_column_and_long_times_fit() {
+        for seconds in [0, 59, 60, 5999, 6000, u32::MAX / 1000] {
+            let elapsed = artwork_clock_cells(seconds, false);
+            let remaining = artwork_clock_cells(seconds, true);
+            assert_eq!(elapsed, remaining[1..]);
+            for (_, cell) in remaining {
+                assert!(ARTWORK_TIME.contains(cell.x, cell.y));
+                assert!(ARTWORK_TIME.contains(cell.x + cell.width - 1, cell.y + cell.height - 1));
+            }
+        }
+        assert_eq!(QUALITY.y, KBPS.y - 1);
+        const {
+            assert!(
+                QUALITY.y + QUALITY.height <= 50,
+                "quality must leave the lower display bezel intact"
             );
         }
     }

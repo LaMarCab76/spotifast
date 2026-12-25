@@ -38,6 +38,42 @@ Spotifast remembers the window position where your desktop allows it.
 Skins can have transparent areas and shapes other than rectangles. Modern
 Winamp 3 and 5 skin formats are not supported; choose classic Winamp 2 skins.
 
+A classic skin can opt into a taller artwork display. Add a UTF-8 file named
+`spotifast.json` to its `.wsz` archive or unpacked folder:
+
+```json
+{"artwork": true}
+```
+
+The square cover is 42 × 42 skin pixels at `(10, 23)`, or 84 × 84 screen pixels
+at 2x. The window grows from 275 × 116 to 275 × 156 skin pixels, downwards from
+its current position. The clock and visualizer sit below the cover. The clock
+keeps the skin's original digit shapes and shading on the screen pixel grid; click it to switch between
+elapsed and remaining time. A missing cover keeps the same layout and shows a
+placeholder. The cover uses Spotifast's existing artwork cache.
+
+The new band on the right follows the current timed lyric line, using the same
+sources and cache as the lyrics panel. Hover it for the source credit. It stays
+blank without timed lyrics, before their first line, during loading, or during
+an explicitly timed empty line. Long lines wrap to two rows and are shortened
+to fit. The source's timestamps determine when each line ends.
+
+The O/A/I/D/V strip is removed in this layout. Right-click the title bar for
+size, always-on-top, song information and visualisation choices. The logo still
+returns to the main window. Seek and transport controls move down together;
+volume, balance and EQ/PL keep their positions. Shaped skins keep their window
+mask, expanded along with the background. Rolled-up mode and skins without the
+optional file keep their original layout. Other Winamp players ignore the file.
+
+The mini player and both normal window layouts show a nominal codec and bitrate
+marked **(inferred)** for confirmed local Spotify playback through librespot.
+This is deduced from the loaded track and the running player's format-selection
+order, including its fallbacks. It is not a measured bitrate, sample rate or
+lossless claim. It stays hidden for Soloist, remote devices, local files,
+loading, playback errors, and any unconfirmed track. Narrow areas hide the whole
+indicator when its provenance cannot fit. Changing bitrate in Settings does not
+change this information until the player is restarted and loads the track.
+
 MilkDrop, opened from a classic skin's mini player, is a panel of the player,
 under the equalizer and the playlist. It wears the skin's generic window frame
 from `gen.bmp`; a skin without one borrows the built-in skin's. Drag its bottom

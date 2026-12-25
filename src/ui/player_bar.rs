@@ -523,6 +523,25 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
         title.size().x.max(subtitle.size().x).min(text_width)
     };
     let info_rect = Rect::from_min_size(pos2(text_left, cy - 18.0), vec2(text_width, 36.0));
+    if let Some(format) = app.inferred_audio_format(now) {
+        let rect = Rect::from_min_size(pos2(text_left, cy + 20.0), vec2(text_width, 12.0));
+        let galley = crate::bidi::layout_line(
+            ui.painter(),
+            format.label(app.locale),
+            theme::regular(9.0),
+            palette.secondary,
+        );
+        // Provenance is indivisible: a narrow bar hides the whole indicator.
+        if galley.size().x <= rect.width() {
+            ui.painter()
+                .with_clip_rect(rect.intersect(ui.clip_rect()))
+                .galley(
+                    crate::bidi::galley_pos(rect, &galley),
+                    galley,
+                    palette.secondary,
+                );
+        }
+    }
 
     let mut text_ui = ui.new_child(
         UiBuilder::new()

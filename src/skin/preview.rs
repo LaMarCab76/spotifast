@@ -140,6 +140,7 @@ impl Sheets<'_> {
     }
 
     fn put(&mut self, sprite: Sprite, area: Area) {
+        let area = layout::main_area(area, self.skin.artwork);
         self.at(sprite, area.x, area.y);
     }
 
@@ -154,7 +155,11 @@ impl Sheets<'_> {
     }
 
     fn bars(&mut self) {
-        let area = layout::VISUALIZER;
+        let area = if self.skin.artwork {
+            layout::ARTWORK_VISUALIZER
+        } else {
+            layout::VISUALIZER
+        };
         let colors = self.skin.vis_colors;
         let block = |x: u32, y: u32, width: u32, height: u32| Box2 {
             x: (area.x + x) as i32,
@@ -174,9 +179,9 @@ impl Sheets<'_> {
             5, 9, 14, 12, 15, 10, 12, 8, 10, 7, 9, 11, 8, 6, 7, 5, 4, 5, 2,
         ];
         for (index, height) in HEIGHTS.iter().enumerate() {
-            let x = 4 * index as u32;
+            let x = (area.width / 19) * index as u32;
             for row in (area.height - height)..area.height {
-                let bar = block(x, row, 3, 1);
+                let bar = block(x, row, area.width / 19 - 1, 1);
                 let shade = colors[2 + row as usize];
                 raster::fill(&mut self.canvas, bar, shade, 255, &self.clip);
             }
@@ -186,7 +191,7 @@ impl Sheets<'_> {
 
 /// The classic main window, as it stands partway through a song.
 fn classic(skin: &Skin) -> Bitmap {
-    let (width, height) = (layout::WINDOW_WIDTH, layout::WINDOW_HEIGHT);
+    let (width, height) = (layout::WINDOW_WIDTH, skin.main_height());
     let mut sheets = Sheets {
         skin,
         canvas: raster::canvas(width, height),
@@ -198,35 +203,93 @@ fn classic(skin: &Skin) -> Bitmap {
         }],
     };
     let s = &mut sheets;
-    s.put(sprites::MAIN_BACKGROUND, Area::new(0, 0, width, height));
+    s.put(
+        Sprite::new(super::Sheet::Main, 0, 0, width, height),
+        Area::new(0, 0, width, height),
+    );
     s.put(sprites::TITLE_BAR_ACTIVE, layout::TITLE_BAR);
     s.put(sprites::OPTIONS_BUTTON, layout::OPTIONS_BUTTON);
     s.put(sprites::MINIMIZE_BUTTON, layout::MINIMIZE_BUTTON);
     s.put(sprites::SHADE_BUTTON, layout::SHADE_BUTTON);
     s.put(sprites::CLOSE_BUTTON, layout::CLOSE_BUTTON);
-    s.put(sprites::CLUTTER_BAR, layout::CLUTTER_BAR);
-    s.put(sprites::STATUS_PLAYING, layout::STATUS);
-    s.put(sprites::WORK_INDICATOR_OFF, layout::WORK_INDICATOR);
+    if skin.artwork {
+        let area = layout::ARTWORK_DISPLAY;
+        raster::fill(
+            &mut s.canvas,
+            Box2 {
+                x: area.x as i32,
+                y: area.y as i32,
+                width: area.width as i32,
+                height: area.height as i32,
+            },
+            skin.vis_colors[0],
+            255,
+            &s.clip,
+        );
+        let cover = layout::ARTWORK;
+        raster::fill(
+            &mut s.canvas,
+            Box2 {
+                x: cover.x as i32,
+                y: cover.y as i32,
+                width: cover.width as i32,
+                height: cover.height as i32,
+            },
+            skin.vis_colors[1],
+            255,
+            &s.clip,
+        );
+        s.text("ART", Area::new(23, 41, 18, 6));
+    } else {
+        s.put(sprites::CLUTTER_BAR, layout::CLUTTER_BAR);
+        s.put(sprites::STATUS_PLAYING, layout::STATUS);
+        s.put(sprites::WORK_INDICATOR_OFF, layout::WORK_INDICATOR);
+    }
     s.put(sprites::STEREO_ON, layout::STEREO);
     s.put(sprites::MONO_OFF, layout::MONO);
     let extended = skin.has_extended_digits();
-    for (digit, cell) in [0, 1, 2, 3].into_iter().zip(layout::TIME_DIGITS) {
-        let sprite = if extended {
-            sprites::digit_ex(digit)
-        } else {
-            sprites::digit(digit)
-        };
-        s.put(sprite, cell);
-    }
-    if extended {
-        s.put(sprites::NUMS_EX_BLANK, layout::MINUS_EX);
+    if skin.artwork {
+        for (glyph, cell) in layout::artwork_clock_cells(83, false) {
+            let sprite = if glyph == ':' {
+                Sprite::new(super::Sheet::Main, 72, 26, 3, 13)
+            } else if extended {
+                sprites::digit_ex(glyph.to_digit(10).unwrap())
+            } else {
+                sprites::digit(glyph.to_digit(10).unwrap())
+            };
+            s.put(sprite, cell);
+        }
     } else {
-        s.put(sprites::NUMBERS_NO_MINUS, layout::MINUS);
+        for (digit, cell) in [0, 1, 2, 3].into_iter().zip(layout::TIME_DIGITS) {
+            s.put(
+                if extended {
+                    sprites::digit_ex(digit)
+                } else {
+                    sprites::digit(digit)
+                },
+                cell,
+            );
+        }
+        if extended {
+            s.put(sprites::NUMS_EX_BLANK, layout::MINUS_EX);
+        } else {
+            s.put(sprites::NUMBERS_NO_MINUS, layout::MINUS);
+        }
     }
     s.bars();
     s.text("SPOTIFAST - SONG ONE", layout::MARQUEE);
-    s.text("320", layout::KBPS);
-    s.text("44", layout::KHZ);
+    raster::fill(
+        &mut s.canvas,
+        Box2 {
+            x: layout::QUALITY.x as i32,
+            y: layout::QUALITY.y as i32,
+            width: layout::QUALITY.width as i32,
+            height: layout::QUALITY.height as i32,
+        },
+        skin.vis_colors[0],
+        255,
+        &s.clip,
+    );
     let volume = 70;
     s.put(
         sprites::volume_frame((volume * (sprites::SLIDER_FRAMES - 1) + 50) / 100),
@@ -249,7 +312,7 @@ fn classic(skin: &Skin) -> Bitmap {
     s.at(
         sprites::POSITION_THUMB,
         layout::POSITION.x + layout::POSITION_TRAVEL * 2 / 5,
-        layout::POSITION.y,
+        layout::main_area(layout::POSITION, skin.artwork).y,
     );
     s.put(sprites::PREVIOUS, layout::PREVIOUS);
     s.put(sprites::PLAY_PRESSED, layout::PLAY);
@@ -355,6 +418,21 @@ mod tests {
         let mut bytes = std::io::Cursor::new(Vec::new());
         image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
         bytes.into_inner()
+    }
+
+    #[test]
+    fn artwork_preview_and_mask_use_the_taller_layout() {
+        let archive = zip::write(&[
+            ("main.png", &png(275, 116, [8, 8, 8]), true),
+            ("spotifast.json", br#"{"artwork":true}"#, true),
+            ("region.txt", b"[Normal]\nNumPoints=4,4\nPointList=1,0 274,0 274,116 1,116 0,1 275,1 275,116 0,116", true),
+        ]);
+        let skin = Skin::from_archive("cover", &archive).unwrap();
+        let preview = of_skin(&skin).unwrap();
+        assert_eq!((preview.width, preview.height), (275, 156));
+        assert_eq!(preview.pixel(0, 0).unwrap()[3], 0);
+        assert_eq!(preview.pixel(0, 155).unwrap()[3], 255);
+        assert_eq!(skin.sheet(super::super::Sheet::Main).height, 156);
     }
 
     #[test]

@@ -316,7 +316,10 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
 /// Who the words come from, as Spotify's own apps credit them: the
 /// provider Spotify names, or the service or file Spotifast read them from.
 /// Words whose source was never kept get no credit rather than a guess.
-fn credit(locale: crate::i18n::Locale, lyrics: &crate::lyrics::Lyrics) -> Option<String> {
+pub(crate) fn credit(
+    locale: crate::i18n::Locale,
+    lyrics: &crate::lyrics::Lyrics,
+) -> Option<String> {
     use crate::lyrics::Source;
     Some(match lyrics.source.as_ref()? {
         Source::Spotify {

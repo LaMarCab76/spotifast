@@ -54,11 +54,11 @@ fn docked_milkdrop(settings: &crate::settings::Settings) -> Option<u32> {
 
 /// The stack's height in skin pixels: the main window, and the equalizer,
 /// the playlist and MilkDrop under it, whichever are open.
-fn stack_height(settings: &crate::settings::Settings) -> u32 {
+fn stack_height(settings: &crate::settings::Settings, skin: &Skin) -> u32 {
     let mut height = if settings.winamp_shaded {
         layout::SHADE_HEIGHT
     } else {
-        layout::WINDOW_HEIGHT
+        skin.main_height()
     };
     if settings.eq_open {
         height += if settings.eq_shaded {
@@ -84,8 +84,11 @@ fn stack_height(settings: &crate::settings::Settings) -> u32 {
 
 /// The window's size in logical points, for the given points per skin
 /// pixel.
-pub fn window_size(settings: &crate::settings::Settings, unit: f32) -> Vec2 {
-    vec2(layout::WINDOW_WIDTH as f32, stack_height(settings) as f32) * unit
+pub fn window_size(settings: &crate::settings::Settings, skin: &Skin, unit: f32) -> Vec2 {
+    vec2(
+        layout::WINDOW_WIDTH as f32,
+        stack_height(settings, skin) as f32,
+    ) * unit
 }
 
 /// A first guess at the window's size, before the display's scale is
@@ -94,7 +97,7 @@ pub fn initial_size(settings: &crate::settings::Settings, skin: &Skin) -> Vec2 {
     let unit = WinampState::scale(settings, 1.0, skin) as f32;
     match &skin.wmp {
         Some(wmp) => vec2(wmp.width as f32, wmp.height as f32) * unit,
-        None => window_size(settings, unit),
+        None => window_size(settings, skin, unit),
     }
 }
 
@@ -158,6 +161,82 @@ impl View<'_> {
             self.origin + vec2(area.x as f32, area.y as f32) * self.unit,
             vec2(area.width as f32, area.height as f32) * self.unit,
         )
+    }
+
+    fn main_area(&self, area: Area) -> Area {
+        layout::main_area(area, self.skin.artwork)
+    }
+
+    fn area_visible(&self, area: Area) -> bool {
+        self.mask.is_none_or(|mask| {
+            (area.y..area.y + area.height).all(|y| {
+                mask.spans(y)
+                    .iter()
+                    .any(|&(from, to)| from <= area.x && to >= area.x + area.width)
+            })
+        })
+    }
+
+    /// Vector text is rasterized at the viewport density and clipped by the
+    /// same shape as sprites, including holes in an opted-in skin.
+    fn galley(&self, area: Area, pos: Pos2, galley: std::sync::Arc<egui::Galley>, color: Color32) {
+        let rect = self.rect(area).intersect(self.ui.clip_rect());
+        if self.area_visible(area) {
+            self.ui
+                .painter()
+                .with_clip_rect(rect)
+                .galley(pos, galley, color);
+        } else if let Some(mask) = self.mask {
+            for y in area.y..area.y + area.height {
+                for &(from, to) in mask.spans(y) {
+                    let left = from.max(area.x);
+                    let right = to.min(area.x + area.width);
+                    if right > left {
+                        let clip = self
+                            .rect(Area::new(left, y, right - left, 1))
+                            .intersect(rect);
+                        self.ui
+                            .painter()
+                            .with_clip_rect(clip)
+                            .galley(pos, galley.clone(), color);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Rebuild a skin glyph as coloured geometry on the screen pixel grid.
+    /// This keeps its own digit shapes and shading, without substituting a
+    /// font or resampling a small texture at a fractional logical size.
+    fn skin_glyph(&self, sprite: Sprite, x: u32, y: u32) {
+        let Some((bitmap, sprite)) = self.skin.sprite(sprite) else {
+            return;
+        };
+        let mut mesh = egui::Mesh::default();
+        for row in 0..sprite.height {
+            let mut column = 0;
+            while column < sprite.width {
+                let rgba = bitmap
+                    .pixel(sprite.x + column, sprite.y + row)
+                    .unwrap_or([0; 4]);
+                let visible = |dx| self.mask.is_none_or(|mask| mask.contains(x + dx, y + row));
+                let start = column;
+                column += 1;
+                while column < sprite.width
+                    && bitmap.pixel(sprite.x + column, sprite.y + row) == Some(rgba)
+                    && visible(column) == visible(start)
+                {
+                    column += 1;
+                }
+                if rgba[3] != 0 && visible(start) {
+                    mesh.add_colored_rect(
+                        self.rect(Area::new(x + start, y + row, column - start, 1)),
+                        Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3]),
+                    );
+                }
+            }
+        }
+        self.ui.painter().add(mesh);
     }
 
     /// A pointer position as a skin x coordinate.
@@ -355,7 +434,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         return;
     }
     let unit = unit(app, &ctx);
-    fit_window(&ctx, window_size(&app.settings, unit));
+    fit_window(&ctx, window_size(&app.settings, &app.winamp.skin, unit));
     let origin = ui.max_rect().min;
     let focused = ctx.input(|input| input.viewport().focused.unwrap_or(true));
     super::keys::handle(app, &ctx);
@@ -391,7 +470,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let mut below_y = if shaded {
         layout::SHADE_HEIGHT
     } else {
-        layout::WINDOW_HEIGHT
+        skin.main_height()
     };
     if app.settings.eq_open {
         let eq_shaded = app.settings.eq_shaded;
@@ -467,14 +546,33 @@ fn full_window(
     time: f64,
 ) -> bool {
     view.sprite(
-        sprites::MAIN_BACKGROUND,
-        Area::new(0, 0, layout::WINDOW_WIDTH, layout::WINDOW_HEIGHT),
+        Sprite::new(
+            Sheet::Main,
+            0,
+            0,
+            layout::WINDOW_WIDTH,
+            view.skin.main_height(),
+        ),
+        Area::new(0, 0, layout::WINDOW_WIDTH, view.skin.main_height()),
     );
     title_bar(app, view, ctx, focused);
-    clutter_bar(app, view, now);
-    status(app, view, now);
+    let expanded = view.skin.artwork;
+    if expanded {
+        artwork(app, view, now);
+    } else {
+        clutter_bar(app, view, now);
+    }
+    status(app, view, now, expanded);
     time_display(app, view, now, time);
-    let vis_moving = visualiser(app, view, now, layout::VISUALIZER);
+    if expanded {
+        lyric_band(app, view, now);
+    }
+    let vis_area = if expanded {
+        layout::ARTWORK_VISUALIZER
+    } else {
+        layout::VISUALIZER
+    };
+    let vis_moving = visualiser(app, view, now, vis_area);
     marquee(app, view, now);
     rates(app, view, now);
     sliders(app, view, now);
@@ -482,7 +580,7 @@ fn full_window(
     transport(app, view, now);
     shuffle_repeat(app, view, now);
     if view
-        .interact(layout::ABOUT, "about", Sense::click())
+        .interact(view.main_area(layout::ABOUT), "about", Sense::click())
         .on_hover_text(super::keys::platform_shortcut(
             &gettext(app.locale, "Back to the big window (Ctrl+M)"),
             &gettext(app.locale, "Back to the big window (Cmd+Shift+M)"),
@@ -587,24 +685,20 @@ fn shade_bar(
         .interact(layout::SHADE_TIME, "shade-time", Sense::click())
         .clicked()
     {
-        app.winamp.time_remaining = !app.winamp.time_remaining;
+        app.actions.push(Action::ToggleWinampTimeRemaining);
     }
     let playing = now.is_some_and(|now| now.playing);
     if let Some(now) = now.filter(|now| !stopped(Some(now))) {
-        let position = match app.seek_preview {
-            Some(fraction) => (fraction * now.duration_ms as f32) as u32,
-            None => now.position_ms,
-        };
-        let remaining = app.winamp.time_remaining && now.duration_ms > 0;
-        let shown = if remaining {
-            now.duration_ms.saturating_sub(position)
-        } else {
-            position
-        };
+        let clock = clock_value(
+            now.position_ms,
+            now.duration_ms,
+            app.seek_preview,
+            app.winamp.time_remaining,
+        );
         let text = format!(
             "{}{}",
-            if remaining { "-" } else { " " },
-            util::format_duration_ms(shown)
+            if clock.remaining { "-" } else { " " },
+            util::format_duration_ms(clock.shown_ms)
         );
         view.text(&text, layout::SHADE_TIME);
     }
@@ -790,6 +884,21 @@ fn options_menu(app: &mut App, ui: &mut Ui, unit: f32) {
             app.actions.push(Action::SetWinampTaskbar(visible));
         }
     }
+    if app.winamp.skin.artwork {
+        let now = app.now_playing();
+        if ui
+            .add_enabled(
+                now.is_some(),
+                egui::Button::new(gettext(locale, "Song info")),
+            )
+            .clicked()
+        {
+            song_info(app, now.as_ref());
+        }
+        ui.menu_button(gettext(locale, "Visualisation"), |ui| {
+            visualisation_menu(app, ui)
+        });
+    }
     let mut milkdrop = app.settings.milkdrop_open;
     if ui
         .checkbox(&mut milkdrop, "MilkDrop")
@@ -940,14 +1049,8 @@ fn clutter_bar(app: &mut App, view: &mut View, now: Option<&NowPlaying>) {
         )
         .on_hover_text(gettext(app.locale, "Song info").as_ref())
         .clicked()
-        && let Some(now) = now
     {
-        if let Some(id) = &now.album_id {
-            app.actions.push(Action::Open(Page::Album(id.clone())));
-        } else if let Some(id) = &now.show_id {
-            app.actions.push(Action::Open(Page::Show(id.clone())));
-        }
-        app.actions.push(Action::ToggleWinampWindow);
+        song_info(app, now);
     }
     // D goes round every size, 1x to 4x: 1x is the skin pixel for pixel
     // on a display without scaling.
@@ -979,31 +1082,46 @@ fn clutter_bar(app: &mut App, view: &mut View, now: Option<&NowPlaying>) {
             "clutter-v",
         )
         .on_hover_text(gettext(app.locale, "Visualisation").as_ref());
-    let locale = app.locale;
     menu(egui::Popup::menu(&vis), view.skin, unit, |ui| {
-        for (mode, label) in [
-            (VisMode::Bars, gettext(locale, "Spectrum analyser")),
-            (VisMode::Scope, gettext(locale, "Oscilloscope")),
-            // Translators: The visualiser choice that shows no visualisation.
-            (VisMode::Off, pgettext(locale, "visualiser", "Nothing")),
-        ] {
-            if ui
-                .selectable_label(app.settings.vis == mode, label.as_ref())
-                .clicked()
-            {
-                app.actions.push(Action::SetVisualiser(mode));
-            }
+        visualisation_menu(app, ui)
+    });
+}
+
+fn song_info(app: &mut App, now: Option<&NowPlaying>) {
+    if let Some(now) = now {
+        if let Some(id) = &now.album_id {
+            app.actions.push(Action::Open(Page::Album(id.clone())));
+        } else if let Some(id) = &now.show_id {
+            app.actions.push(Action::Open(Page::Show(id.clone())));
         }
-        ui.separator();
-        let mut milkdrop = app.settings.milkdrop_open;
+        app.actions.push(Action::ToggleWinampWindow);
+    }
+}
+
+fn visualisation_menu(app: &mut App, ui: &mut Ui) {
+    let locale = app.locale;
+    for (mode, label) in [
+        (VisMode::Bars, gettext(locale, "Spectrum analyser")),
+        (VisMode::Scope, gettext(locale, "Oscilloscope")),
+        // Translators: The visualiser choice that shows no visualisation.
+        (VisMode::Off, pgettext(locale, "visualiser", "Nothing")),
+    ] {
         if ui
-            .checkbox(&mut milkdrop, "MilkDrop")
-            .on_hover_text(super::keys::MILKDROP_SHORTCUT)
+            .selectable_label(app.settings.vis == mode, label.as_ref())
             .clicked()
         {
-            app.actions.push(Action::ToggleWinampMilkdrop);
+            app.actions.push(Action::SetVisualiser(mode));
         }
-    });
+    }
+    ui.separator();
+    let mut milkdrop = app.settings.milkdrop_open;
+    if ui
+        .checkbox(&mut milkdrop, "MilkDrop")
+        .on_hover_text(super::keys::MILKDROP_SHORTCUT)
+        .clicked()
+    {
+        app.actions.push(Action::ToggleWinampMilkdrop);
+    }
 }
 
 /// The full or rolled-up display: the spectrum analyser, the oscilloscope,
@@ -1100,22 +1218,24 @@ fn stopped(now: Option<&NowPlaying>) -> bool {
 
 /// The play, pause, and stop lamp, the work indicator, and the mono and
 /// stereo lamps, which are a switch here: MONO folds the channels together.
-fn status(app: &mut App, view: &mut View, now: Option<&NowPlaying>) {
-    let status = match now {
-        Some(now) if now.playing || now.loading => sprites::STATUS_PLAYING,
-        Some(_) if !stopped(now) => sprites::STATUS_PAUSED,
-        _ => sprites::STATUS_STOPPED,
-    };
-    view.sprite(status, layout::STATUS);
-    let working = now.is_some_and(|now| now.loading);
-    view.sprite(
-        if working {
-            sprites::WORK_INDICATOR_ON
-        } else {
-            sprites::WORK_INDICATOR_OFF
-        },
-        layout::WORK_INDICATOR,
-    );
+fn status(app: &mut App, view: &mut View, now: Option<&NowPlaying>, has_artwork: bool) {
+    if !has_artwork {
+        let status = match now {
+            Some(now) if now.playing || now.loading => sprites::STATUS_PLAYING,
+            Some(_) if !stopped(now) => sprites::STATUS_PAUSED,
+            _ => sprites::STATUS_STOPPED,
+        };
+        view.sprite(status, layout::STATUS);
+        let working = now.is_some_and(|now| now.loading);
+        view.sprite(
+            if working {
+                sprites::WORK_INDICATOR_ON
+            } else {
+                sprites::WORK_INDICATOR_OFF
+            },
+            layout::WORK_INDICATOR,
+        );
+    }
     let sounding = now.is_some() && !stopped(now);
     let mono = app.settings.mono;
     let (stereo, mono_lamp) = match (sounding, mono) {
@@ -1143,72 +1263,256 @@ fn status(app: &mut App, view: &mut View, now: Option<&NowPlaying>) {
     }
 }
 
-/// The time in the skin's digits: elapsed, or remaining with a minus sign,
-/// blinking while paused, blank with nothing on.
-fn time_display(app: &mut App, view: &mut View, now: Option<&NowPlaying>, time: f64) {
-    let whole = Area::new(
-        layout::MINUS_EX.x,
-        layout::MINUS_EX.y,
-        layout::SECOND_ONES.x + layout::SECOND_ONES.width - layout::MINUS_EX.x,
-        layout::MINUS_EX.height,
+/// The cover has a stable place, including while absent or downloading.
+fn artwork(app: &App, view: &mut View, now: Option<&NowPlaying>) {
+    let [r, g, b] = view.skin.vis_colors[0];
+    let display = layout::ARTWORK_DISPLAY;
+    view.fill(
+        display.x,
+        display.y,
+        display.width,
+        display.height,
+        Color32::from_rgb(r, g, b),
     );
+    let area = layout::ARTWORK;
+    if !view.area_visible(area) {
+        return;
+    }
+    super::widgets::paint_cover(
+        view.ui,
+        &app.palette,
+        now.and_then(|now| now.art_url.as_deref()),
+        view.rect(area),
+        0.0,
+        crate::theme::Icon::Music,
+        Some(app.backend.art()),
+    );
+    if now.is_some_and(|now| now.loading) {
+        view.fill(
+            area.x,
+            area.y,
+            area.width,
+            area.height,
+            Color32::from_black_alpha(120),
+        );
+    }
+}
+
+/// Only confirmed playback can name the line currently being sung.
+fn mini_lyric<'a>(app: &'a App, now: Option<&NowPlaying>) -> Option<&'a crate::lyrics::Lyrics> {
+    let now =
+        now.filter(|now| !stopped(Some(now)) && !now.loading && !now.resuming && !now.is_episode)?;
+    if app.lyrics_uri.as_deref() != Some(now.uri.as_str())
+        || (now.local && app.local.error.is_some())
+        || (app.targets_own_soloist()
+            && matches!(app.soloist_status, crate::soloist::Status::Failed(_)))
+    {
+        return None;
+    }
+    match &app.lyrics {
+        crate::model::Loadable::Loaded(Some(lyrics)) if lyrics.synced && !lyrics.instrumental => {
+            Some(lyrics)
+        }
+        _ => None,
+    }
+}
+
+fn lyric_band(app: &mut App, view: &mut View, now: Option<&NowPlaying>) {
+    let area = layout::ARTWORK_LYRICS;
+    let [r, g, b] = view.skin.vis_colors[0];
+    view.fill(
+        area.x,
+        area.y,
+        area.width,
+        area.height,
+        Color32::from_rgb(r, g, b),
+    );
+    if let Some(now) = now.filter(|now| !stopped(Some(now)) && !now.loading && !now.resuming)
+        && app.lyrics_wanted()
+        && (app.lyrics_uri.as_deref() != Some(now.uri.as_str())
+            || matches!(app.lyrics, crate::model::Loadable::NotLoaded))
+    {
+        app.actions.push(Action::RequestLyrics);
+    }
+    let Some(lyrics) = mini_lyric(app, now) else {
+        return;
+    };
+    let response = view.interact(area, "lyric-credit", Sense::hover());
+    if let Some(credit) = super::lyrics::credit(app.locale, lyrics) {
+        response.on_hover_text(credit);
+    }
+    let Some(line) = now
+        .and_then(|now| lyrics.active_line(now.position_ms))
+        .and_then(|index| lyrics.lines.get(index))
+    else {
+        return;
+    };
+    if line.text.trim().is_empty() {
+        return;
+    }
+    let [r, g, b] = view.skin.clock_color();
+    let color = Color32::from_rgb(r, g, b);
+    let rect = view.rect(area).shrink(2.0 * view.unit);
+    let galley = crate::bidi::layout(
+        view.ui.painter(),
+        &line.text,
+        egui::FontId::proportional(9.0 * view.unit),
+        color,
+        rect.width(),
+        2,
+        Some('…'),
+    );
+    let rect = rect.translate(vec2(0.0, (rect.height() - galley.size().y).max(0.0) / 2.0));
+    let pos = crate::bidi::galley_pos(rect, &galley);
+    view.galley(area, pos, galley, color);
+}
+
+/// The value shared by the full and rolled-up clocks. A preview follows
+/// the seek thumb, and countdown never wraps past the end of a song.
+#[derive(Debug, PartialEq, Eq)]
+struct ClockValue {
+    shown_ms: u32,
+    remaining: bool,
+}
+
+fn clock_value(
+    position_ms: u32,
+    duration_ms: u32,
+    seek_preview: Option<f32>,
+    countdown: bool,
+) -> ClockValue {
+    let position = seek_preview.map_or(position_ms, |fraction| {
+        (fraction.clamp(0.0, 1.0) * duration_ms as f32) as u32
+    });
+    let remaining = countdown && duration_ms > 0;
+    ClockValue {
+        shown_ms: if remaining {
+            duration_ms.saturating_sub(position)
+        } else {
+            position
+        },
+        remaining,
+    }
+}
+
+/// Both clocks keep the skin's original digit face. The expanded clock
+/// reconstructs those glyphs as screen-aligned geometry at every scale.
+fn time_display(app: &mut App, view: &mut View, now: Option<&NowPlaying>, time: f64) {
+    let vector = view.skin.artwork;
+    let whole = if vector {
+        layout::ARTWORK_TIME
+    } else {
+        Area::new(
+            layout::MINUS_EX.x,
+            layout::MINUS_EX.y,
+            layout::SECOND_ONES.x + layout::SECOND_ONES.width - layout::MINUS_EX.x,
+            layout::MINUS_EX.height,
+        )
+    };
     if view.interact(whole, "time", Sense::click()).clicked() {
-        app.winamp.time_remaining = !app.winamp.time_remaining;
+        app.actions.push(Action::ToggleWinampTimeRemaining);
+    }
+    let shown = now
+        .filter(|now| !stopped(Some(now)))
+        .filter(|now| now.playing || now.loading || (time * 2.0).floor() as i64 % 2 == 0)
+        .map(|now| {
+            clock_value(
+                now.position_ms,
+                now.duration_ms,
+                app.seek_preview,
+                app.winamp.time_remaining,
+            )
+        });
+    if vector {
+        let Some(clock) = shown else {
+            return;
+        };
+        let extended = view.skin.has_extended_digits();
+        for (glyph, cell) in layout::artwork_clock_cells(clock.shown_ms / 1000, clock.remaining) {
+            let (x, y) = (cell.x, cell.y);
+            match glyph {
+                ':' => {
+                    view.skin_glyph(Sprite::new(Sheet::Main, 72, 26, 3, 13), x, y);
+                }
+                '-' => {
+                    if extended {
+                        view.skin_glyph(sprites::NUMS_EX_MINUS, x, y);
+                    } else {
+                        view.skin_glyph(sprites::NUMBERS_MINUS, x + 2, y + 6);
+                    }
+                }
+                digit => {
+                    let digit = digit.to_digit(10).unwrap_or(0);
+                    view.skin_glyph(
+                        if extended {
+                            sprites::digit_ex(digit)
+                        } else {
+                            sprites::digit(digit)
+                        },
+                        x,
+                        y,
+                    );
+                }
+            }
+        }
+        return;
     }
     let extended = view.skin.has_extended_digits();
-    // The blank digit is painted, not left out: what the main sheet has
-    // under the digits is the skin's own idea of an empty display, which
-    // is not always empty.
-    let blank = |view: &mut View| {
-        if extended {
-            for cell in layout::TIME_DIGITS {
-                view.sprite(sprites::NUMS_EX_BLANK, cell);
-            }
-            view.sprite(sprites::NUMS_EX_BLANK, layout::MINUS_EX);
-        } else {
-            for cell in layout::TIME_DIGITS {
-                view.sprite(sprites::NUMBERS_BLANK, cell);
-            }
-            view.sprite(sprites::NUMBERS_NO_MINUS, layout::MINUS);
+    let Some(clock) = shown else {
+        for cell in layout::TIME_DIGITS {
+            view.sprite(
+                if extended {
+                    sprites::NUMS_EX_BLANK
+                } else {
+                    sprites::NUMBERS_BLANK
+                },
+                cell,
+            );
         }
-    };
-    let Some(now) = now.filter(|now| !stopped(Some(now))) else {
-        blank(view);
+        view.sprite(
+            if extended {
+                sprites::NUMS_EX_BLANK
+            } else {
+                sprites::NUMBERS_NO_MINUS
+            },
+            if extended {
+                layout::MINUS_EX
+            } else {
+                layout::MINUS
+            },
+        );
         return;
     };
-    let paused = !now.playing && !now.loading;
-    if paused && (time * 2.0).floor() as i64 % 2 == 1 {
-        blank(view);
-        return;
-    }
-    let position = match app.seek_preview {
-        Some(fraction) => (fraction * now.duration_ms as f32) as u32,
-        None => now.position_ms,
-    };
-    let remaining = app.winamp.time_remaining && now.duration_ms > 0;
-    let shown = if remaining {
-        now.duration_ms.saturating_sub(position)
-    } else {
-        position
-    };
-    let seconds = shown / 1000;
+    let seconds = clock.shown_ms / 1000;
     let minutes = (seconds / 60).min(99);
     let seconds = seconds % 60;
-    let digits = [minutes / 10, minutes % 10, seconds / 10, seconds % 10];
-    for (value, cell) in digits.into_iter().zip(layout::TIME_DIGITS) {
-        let sprite = if extended {
-            sprites::digit_ex(value)
+    for (value, cell) in [minutes / 10, minutes % 10, seconds / 10, seconds % 10]
+        .into_iter()
+        .zip(layout::TIME_DIGITS)
+    {
+        view.sprite(
+            if extended {
+                sprites::digit_ex(value)
+            } else {
+                sprites::digit(value)
+            },
+            cell,
+        );
+    }
+    let minus = match (extended, clock.remaining) {
+        (true, true) => sprites::NUMS_EX_MINUS,
+        (true, false) => sprites::NUMS_EX_BLANK,
+        (false, true) => sprites::NUMBERS_MINUS,
+        (false, false) => sprites::NUMBERS_NO_MINUS,
+    };
+    view.sprite(
+        minus,
+        if extended {
+            layout::MINUS_EX
         } else {
-            sprites::digit(value)
-        };
-        view.sprite(sprite, cell);
-    }
-    match (extended, remaining) {
-        (true, true) => view.sprite(sprites::NUMS_EX_MINUS, layout::MINUS_EX),
-        (true, false) => view.sprite(sprites::NUMS_EX_BLANK, layout::MINUS_EX),
-        (false, true) => view.sprite(sprites::NUMBERS_MINUS, layout::MINUS),
-        (false, false) => view.sprite(sprites::NUMBERS_NO_MINUS, layout::MINUS),
-    }
+            layout::MINUS
+        },
+    );
 }
 
 /// What the marquee says: a slider while it moves, as Winamp announced
@@ -1375,17 +1679,38 @@ fn marquee_pixels(app: &mut App, view: &mut View, text: &str, offset: usize) {
     }
 }
 
-/// The bitrate and sample rate, as far as they are known: the bitrate is
-/// the one chosen for this computer, so a device across the room shows
-/// none.
+/// Remove the old preference/constant and their baked-in units. Only a
+/// confirmed source deduction can occupy this area now.
 fn rates(app: &App, view: &mut View, now: Option<&NowPlaying>) {
-    let Some(now) = now.filter(|now| !stopped(Some(now))) else {
+    let [r, g, b] = view.skin.vis_colors[0];
+    let area = layout::QUALITY;
+    view.fill(
+        area.x,
+        area.y,
+        area.width,
+        area.height,
+        Color32::from_rgb(r, g, b),
+    );
+    let Some(format) = now
+        .filter(|now| !stopped(Some(now)))
+        .and_then(|now| app.inferred_audio_format(now))
+    else {
         return;
     };
-    if now.local {
-        view.text(&format!("{:>3}", app.settings.bitrate), layout::KBPS);
+    let text = format.label(app.locale);
+    let [r, g, b] = view.skin.clock_color();
+    let color = Color32::from_rgb(r, g, b);
+    let rect = view.rect(area);
+    let galley = crate::bidi::layout_line(
+        view.ui.painter(),
+        text,
+        egui::FontId::monospace(6.0 * view.unit),
+        color,
+    );
+    if galley.size().x <= rect.width() {
+        let pos = pos2(rect.left(), rect.center().y - galley.size().y / 2.0);
+        view.galley(area, pos, galley, color);
     }
-    view.text("44", layout::KHZ);
 }
 
 fn sliders(app: &mut App, view: &mut View, now: Option<&NowPlaying>) {
@@ -1455,11 +1780,11 @@ fn sliders(app: &mut App, view: &mut View, now: Option<&NowPlaying>) {
 
     // The seek bar. The thumb only exists while something plays, as in
     // Winamp, so an empty or stopped player has nothing to drag.
-    view.sprite(sprites::POSITION_TRACK, layout::POSITION);
+    view.sprite(sprites::POSITION_TRACK, view.main_area(layout::POSITION));
     let Some(now) = now.filter(|now| now.duration_ms > 0 && !stopped(Some(now))) else {
         return;
     };
-    let (response, event) = view.slider(layout::POSITION, "position", 29);
+    let (response, event) = view.slider(view.main_area(layout::POSITION), "position", 29);
     match event {
         SliderEvent::Dragging(value) => app.seek_preview = Some(value),
         SliderEvent::Committed(value) => {
@@ -1478,8 +1803,9 @@ fn sliders(app: &mut App, view: &mut View, now: Option<&NowPlaying>) {
     } else {
         sprites::POSITION_THUMB
     };
-    let thumb_x = layout::POSITION.x + (fraction * layout::POSITION_TRAVEL as f32).round() as u32;
-    view.sprite_at(thumb, thumb_x, layout::POSITION.y);
+    let thumb_x = view.main_area(layout::POSITION).x
+        + (fraction * layout::POSITION_TRAVEL as f32).round() as u32;
+    view.sprite_at(thumb, thumb_x, view.main_area(layout::POSITION).y);
 }
 
 /// A slider position as a balance, -1 to 1, snapping to the centre the
@@ -1519,7 +1845,7 @@ fn transport(app: &mut App, view: &mut View, now: Option<&NowPlaying>) {
     let playing = now.is_some_and(|now| now.playing);
     if view
         .button(
-            layout::PREVIOUS,
+            view.main_area(layout::PREVIOUS),
             sprites::PREVIOUS,
             sprites::PREVIOUS_PRESSED,
             "previous",
@@ -1535,7 +1861,12 @@ fn transport(app: &mut App, view: &mut View, now: Option<&NowPlaying>) {
         sprites::PLAY
     };
     if view
-        .button(layout::PLAY, play, sprites::PLAY_PRESSED, "play")
+        .button(
+            view.main_area(layout::PLAY),
+            play,
+            sprites::PLAY_PRESSED,
+            "play",
+        )
         .clicked()
     {
         // Play on a playing song starts it over, as it did.
@@ -1551,7 +1882,12 @@ fn transport(app: &mut App, view: &mut View, now: Option<&NowPlaying>) {
         sprites::PAUSE
     };
     if view
-        .button(layout::PAUSE, pause, sprites::PAUSE_PRESSED, "pause")
+        .button(
+            view.main_area(layout::PAUSE),
+            pause,
+            sprites::PAUSE_PRESSED,
+            "pause",
+        )
         .clicked()
         && now.is_some()
     {
@@ -1563,7 +1899,12 @@ fn transport(app: &mut App, view: &mut View, now: Option<&NowPlaying>) {
         sprites::STOP
     };
     if view
-        .button(layout::STOP, stop, sprites::STOP_PRESSED, "stop")
+        .button(
+            view.main_area(layout::STOP),
+            stop,
+            sprites::STOP_PRESSED,
+            "stop",
+        )
         .clicked()
         && now.is_some()
     {
@@ -1573,14 +1914,19 @@ fn transport(app: &mut App, view: &mut View, now: Option<&NowPlaying>) {
         app.actions.push(Action::Seek(0));
     }
     if view
-        .button(layout::NEXT, sprites::NEXT, sprites::NEXT_PRESSED, "next")
+        .button(
+            view.main_area(layout::NEXT),
+            sprites::NEXT,
+            sprites::NEXT_PRESSED,
+            "next",
+        )
         .clicked()
     {
         app.actions.push(Action::Next);
     }
     if view
         .button(
-            layout::EJECT,
+            view.main_area(layout::EJECT),
             sprites::EJECT,
             sprites::EJECT_PRESSED,
             "eject",
@@ -1600,7 +1946,7 @@ fn shuffle_repeat(app: &mut App, view: &mut View, now: Option<&NowPlaying>) {
         (sprites::SHUFFLE_OFF, sprites::SHUFFLE_OFF_PRESSED)
     };
     if view
-        .button(layout::SHUFFLE, normal, pressed, "shuffle")
+        .button(view.main_area(layout::SHUFFLE), normal, pressed, "shuffle")
         .clicked()
     {
         app.actions.push(Action::ToggleShuffle);
@@ -1612,7 +1958,7 @@ fn shuffle_repeat(app: &mut App, view: &mut View, now: Option<&NowPlaying>) {
         (sprites::REPEAT_OFF, sprites::REPEAT_OFF_PRESSED)
     };
     if view
-        .button(layout::REPEAT, normal, pressed, "repeat")
+        .button(view.main_area(layout::REPEAT), normal, pressed, "repeat")
         .clicked()
     {
         // Winamp's repeat is on or off; on means the whole list.
@@ -1736,6 +2082,32 @@ mod tests {
     }
 
     #[test]
+    fn clocks_follow_seek_preview_and_saturate_remaining_time() {
+        assert_eq!(clock_value(33_000, 200_000, None, false).shown_ms, 33_000);
+        assert_eq!(
+            clock_value(33_000, 200_000, Some(0.5), false).shown_ms,
+            100_000
+        );
+        assert_eq!(
+            clock_value(33_000, 200_000, Some(0.5), true).shown_ms,
+            100_000
+        );
+        assert_eq!(clock_value(201_000, 200_000, None, true).shown_ms, 0);
+        assert_eq!(clock_value(33_000, 200_000, Some(2.0), true).shown_ms, 0);
+        assert_eq!(
+            clock_value(33_000, 0, None, true),
+            ClockValue {
+                shown_ms: 33_000,
+                remaining: false
+            }
+        );
+        assert_eq!(
+            clock_value(6_000_000, 8_000_000, None, false).shown_ms,
+            6_000_000
+        );
+    }
+
+    #[test]
     fn the_first_size_is_a_whole_multiple_of_the_skin() {
         let skin = Skin::builtin();
         let mut settings = crate::settings::Settings::default();
@@ -1760,17 +2132,17 @@ mod tests {
             playlist_open: true,
             ..Default::default()
         };
-        let without = window_size(&settings, 1.0);
+        let without = window_size(&settings, &Skin::builtin(), 1.0);
         settings.milkdrop_open = true;
         settings.milkdrop_panel_height = 232;
         assert_eq!(
-            window_size(&settings, 1.0),
+            window_size(&settings, &Skin::builtin(), 1.0),
             without + vec2(0.0, 232.0),
             "the main window's width, and taller"
         );
         assert_eq!(
-            window_size(&settings, 2.0),
-            window_size(&settings, 1.0) * 2.0
+            window_size(&settings, &Skin::builtin(), 2.0),
+            window_size(&settings, &Skin::builtin(), 1.0) * 2.0
         );
     }
 

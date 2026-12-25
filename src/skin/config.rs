@@ -70,6 +70,36 @@ impl Mask {
         }
     }
 
+    /// Grow the artwork window with exactly the background's pixel mapping.
+    pub fn expanded_artwork(&self) -> Self {
+        let width = super::layout::WINDOW_WIDTH;
+        let height = super::layout::ARTWORK_WINDOW_HEIGHT;
+        let rows = (0..height)
+            .map(|y| {
+                let mut spans = Vec::new();
+                let mut start = None;
+                for x in 0..=width {
+                    let visible =
+                        x < width && self.contains(x, super::layout::artwork_source_y(x, y));
+                    match (start, visible) {
+                        (None, true) => start = Some(x),
+                        (Some(from), false) => {
+                            spans.push((from, x));
+                            start = None;
+                        }
+                        _ => {}
+                    }
+                }
+                spans
+            })
+            .collect();
+        Self {
+            width,
+            height,
+            rows,
+        }
+    }
+
     pub fn spans(&self, y: u32) -> &[(u32, u32)] {
         self.rows.get(y as usize).map_or(&[], Vec::as_slice)
     }
@@ -303,6 +333,39 @@ fn rgb_line(line: &str) -> Option<Rgb> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expanded_masks_keep_corners_holes_and_lower_edges() {
+        let mask = Mask::from_polygons(
+            275,
+            116,
+            &[
+                vec![(1, 0), (274, 0), (274, 116), (1, 116)],
+                vec![(0, 1), (275, 1), (275, 116), (0, 116)],
+            ],
+        );
+        let expanded = mask.expanded_artwork();
+        assert_eq!(expanded.height, 156);
+        assert!(!expanded.contains(0, 0));
+        assert!(expanded.contains(0, 155));
+        for (x, y) in [
+            (0, 155),
+            (274, 155),
+            (10, 104),
+            (200, 111),
+            (10, 105),
+            (200, 112),
+        ] {
+            assert_eq!(
+                expanded.contains(x, y),
+                mask.contains(x, super::super::layout::artwork_source_y(x, y))
+            );
+        }
+        let narrow = Mask::from_polygons(275, 116, &[vec![(0, 0), (30, 0), (30, 116), (0, 116)]])
+            .expanded_artwork();
+        assert!(narrow.contains(29, 155));
+        assert!(!narrow.contains(30, 155));
+    }
 
     #[test]
     fn a_typical_pledit_file_is_read() {

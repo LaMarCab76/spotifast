@@ -109,6 +109,9 @@ pub struct Skin {
     pub vis_colors: VisColors,
     /// The windows' shapes, for skins that are not rectangles.
     pub regions: Regions,
+    /// A classic skin may opt into a taller cover and lyrics display in
+    /// `spotifast.json`. Other players ignore that file.
+    pub artwork: bool,
     /// Set when this is a Windows Media Player skin: the mini player then
     /// draws it instead of the Winamp windows.
     pub wmp: Option<Arc<wmp::Wmp>>,
@@ -242,6 +245,7 @@ impl Skin {
             playlist: PlaylistStyle::default(),
             vis_colors,
             regions: Regions::default(),
+            artwork: false,
             wmp: Some(Arc::new(wmp)),
         })
     }
@@ -288,14 +292,73 @@ impl Skin {
         let regions = text("region.txt")
             .map(|text| config::parse_regions(&text))
             .unwrap_or_default();
-        Ok(Self {
+        let artwork = text("spotifast.json")
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|options| options.get("artwork").and_then(serde_json::Value::as_bool))
+            .unwrap_or(false);
+        let mut skin = Self {
             name,
             sheets,
             playlist,
             vis_colors,
             regions,
+            artwork,
             wmp: None,
-        })
+        };
+        if artwork {
+            let source = skin.sheet(Sheet::Main);
+            let mut rgba = Vec::with_capacity(
+                (layout::WINDOW_WIDTH * layout::ARTWORK_WINDOW_HEIGHT * 4) as usize,
+            );
+            for y in 0..layout::ARTWORK_WINDOW_HEIGHT {
+                for x in 0..layout::WINDOW_WIDTH {
+                    rgba.extend_from_slice(
+                        &source
+                            .pixel(x, layout::artwork_source_y(x, y))
+                            .unwrap_or([0; 4]),
+                    );
+                }
+            }
+            skin.sheets.insert(
+                Sheet::Main,
+                Bitmap {
+                    width: layout::WINDOW_WIDTH,
+                    height: layout::ARTWORK_WINDOW_HEIGHT,
+                    rgba,
+                },
+            );
+            skin.regions.normal = skin.regions.normal.map(|mask| mask.expanded_artwork());
+        }
+        Ok(skin)
+    }
+
+    pub fn main_height(&self) -> u32 {
+        if self.artwork {
+            layout::ARTWORK_WINDOW_HEIGHT
+        } else {
+            layout::WINDOW_HEIGHT
+        }
+    }
+
+    /// Keep the skin's digit colour, including dark digits on a light face.
+    /// Compare its eight with the blank cell rather than choosing white.
+    pub fn clock_color(&self) -> Rgb {
+        let (digit, blank) = if self.has_extended_digits() {
+            (sprites::digit_ex(8), sprites::NUMS_EX_BLANK)
+        } else {
+            (sprites::digit(8), sprites::NUMBERS_BLANK)
+        };
+        let sheet = self.sheet(digit.sheet);
+        (0..digit.height)
+            .flat_map(|y| (0..digit.width).map(move |x| (x, y)))
+            .filter_map(|(x, y)| {
+                let p = sheet.pixel(digit.x + x, digit.y + y)?;
+                let b = sheet.pixel(blank.x + x, blank.y + y)?;
+                let contrast: u32 = (0..3).map(|i| u32::from(p[i].abs_diff(b[i]))).sum();
+                (p[3] > 0 && contrast > 0).then_some((contrast, [p[0], p[1], p[2]]))
+            })
+            .max_by_key(|(contrast, _)| *contrast)
+            .map_or(self.vis_colors[18], |(_, color)| color)
     }
 
     /// The skin Spotifast ships, drawn for it and packed as a `.wsz` like
@@ -430,7 +493,7 @@ pub(crate) const MAX_SKIN_DEPTH: usize = 8;
 fn wanted(file_name: &str) -> bool {
     if matches!(
         file_name,
-        "pledit.txt" | "viscolor.txt" | "region.txt" | "skin.xml"
+        "pledit.txt" | "viscolor.txt" | "region.txt" | "skin.xml" | "spotifast.json"
     ) {
         return true;
     }
@@ -536,6 +599,32 @@ mod tests {
         assert_eq!(skin.playlist.normal, [0x12, 0x34, 0x56]);
         assert_eq!(skin.vis_colors[0], [9, 8, 7]);
         assert_eq!(skin.vis_colors[1], config::DEFAULT_VIS_COLORS[1]);
+    }
+
+    #[test]
+    fn artwork_is_opt_in_and_invalid_metadata_keeps_the_classic_display() {
+        let main = png(275, 116, [1, 2, 3]);
+        for (options, expected) in [
+            (r#"{"artwork":true}"#, true),
+            ("\u{feff}{\"artwork\":true}", true),
+            (r#"{"artwork":false}"#, false),
+            (r#"{"artwork":"true"}"#, false),
+            (r#"{"artwork":1}"#, false),
+            (r#"{}"#, false),
+            (r#"[]"#, false),
+            ("broken json", false),
+        ] {
+            let archive = zip::write(&[
+                ("main.bmp", &main, true),
+                ("Nested/SPOTIFAST.JSON", options.as_bytes(), true),
+            ]);
+            let skin = Skin::from_archive("artwork", &archive).unwrap();
+            assert_eq!(skin.artwork, expected, "{options}");
+        }
+        let plain = zip::write(&[("main.bmp", &main, true)]);
+        assert!(!Skin::from_archive("classic", &plain).unwrap().artwork);
+        assert!(!Skin::builtin().artwork);
+        assert!(!Skin::ribbon().unwrap().artwork);
     }
 
     #[test]
@@ -671,11 +760,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("spotifast-skin-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("MAIN.BMP"), png(275, 116, [7, 7, 7])).unwrap();
+        std::fs::write(dir.join("SPOTIFAST.JSON"), br#"{"artwork":true}"#).unwrap();
         std::fs::write(dir.join("readme.txt"), b"a folder skin").unwrap();
         let skin = Skin::load(&dir).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(skin.name, dir.file_name().unwrap().to_string_lossy());
         assert_eq!(skin.sheet(Sheet::Main).pixel(1, 1), Some([7, 7, 7, 255]));
+        assert!(skin.artwork);
     }
 
     #[test]

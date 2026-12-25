@@ -125,6 +125,10 @@ A classic look for your music, with Winamp 2 `.wsz` and Windows Media Player `.w
 a playlist, and animated sound displays. Switch with **Ctrl+M**
 (**Cmd+Shift+M** on macOS), the shrink button, or Settings.
 The spectrum analyser and oscilloscope also work in the collapsed title bar.
+Classic skins can opt into a taller display with a large square cover, a sharp
+clock in the skin's original digit style and visualizer underneath, and the current timed lyric on the right.
+The mini player and normal player bar show nominal codec/bitrate marked as
+inferred for confirmed local librespot playback; other playback leaves it hidden.
 
 <p align="center">
   <img src="docs/assets/images/winamp.png" alt="Spotifast's Winamp mini player with the built-in skin, equalizer, and playlist" width="320">

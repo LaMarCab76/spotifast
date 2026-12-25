@@ -2328,6 +2328,45 @@ impl App {
         }))
     }
 
+    /// A format inferred for the confirmed local occurrence, never settings,
+    /// a resume preview, a pending transfer, or Soloist's captured PCM.
+    pub fn inferred_audio_format(
+        &self,
+        now: &NowPlaying,
+    ) -> Option<crate::player::quality::InferredFormat> {
+        if !now.local
+            || now.loading
+            || now.resuming
+            || !self.local.is_active()
+            || self.local.loading
+            || self.local.replay_pending
+            || self.local.error.is_some()
+            || !matches!(self.local.playback, Playback::Playing | Playback::Paused)
+            || self.local_transfer_sequence == Some(self.local.track_sequence)
+            || (self.soloist_audio && self.targets_own_soloist())
+        {
+            return None;
+        }
+        let track = self.local.track.as_ref()?;
+        let quality = self.local.inferred_quality.as_ref()?;
+        (quality.confirmed
+            && quality.sequence == self.local.track_sequence
+            && quality.uri == track.uri
+            && now.uri == track.uri)
+            .then_some(quality.format)
+    }
+
+    /// The same lyrics request/cache serves each visible lyrics surface.
+    pub fn lyrics_wanted(&self) -> bool {
+        self.show_lyrics_panel
+            || self.lyrics_fullscreen.is_some()
+            || (!self.window_hidden
+                && self.settings.winamp_window
+                && !self.settings.winamp_shaded
+                && self.winamp.skin.artwork
+                && self.winamp.skin.wmp.is_none())
+    }
+
     pub fn now_playing(&self) -> Option<NowPlaying> {
         if let Some(now) = &self.frame_now {
             return Some(now.clone());
@@ -3517,7 +3556,7 @@ impl App {
                         }
                         if matches!(self.lyrics, Loadable::Loaded(None) | Loadable::Failed(_)) {
                             self.lyrics = Loadable::NotLoaded;
-                            if self.show_lyrics_panel || self.lyrics_fullscreen.is_some() {
+                            if self.lyrics_wanted() {
                                 self.request_lyrics();
                             }
                         }
@@ -4379,7 +4418,7 @@ impl App {
         if self.show_now_playing_panel {
             self.request_now_playing_artist();
         }
-        if self.show_lyrics_panel || self.lyrics_fullscreen.is_some() {
+        if self.lyrics_wanted() {
             // Fullscreen shows lyrics without the panel flag when the
             // queue column is open; a track change must refresh them.
             self.request_lyrics();
@@ -14045,6 +14084,14 @@ impl App {
             Action::ToggleMono => {
                 self.settings.mono = !self.settings.mono;
                 self.push_eq();
+            }
+            Action::RequestLyrics => {
+                if self.lyrics_wanted() {
+                    self.request_lyrics();
+                }
+            }
+            Action::ToggleWinampTimeRemaining => {
+                self.winamp.time_remaining = !self.winamp.time_remaining;
             }
             Action::ToggleWinampShade => {
                 self.settings.winamp_shaded = !self.settings.winamp_shaded;
@@ -27846,6 +27893,74 @@ mod tests {
                 .commands
                 .contains(&egui::ViewportCommand::Fullscreen(false))
         );
+    }
+
+    #[test]
+    fn inferred_audio_is_hidden_outside_its_confirmed_local_occurrence() {
+        use crate::player::quality::{InferredFormat, InferredQuality};
+        let mut app = headless_app();
+        app.local.playback = Playback::Playing;
+        app.local.track_sequence = 7;
+        app.local.track = Some(crate::player::LocalTrack {
+            uri: "spotify:track:quality".into(),
+            ..Default::default()
+        });
+        let format = InferredFormat {
+            codec: "MP3",
+            kbps: 256,
+        };
+        app.local.inferred_quality = Some(InferredQuality {
+            uri: "spotify:track:quality".into(),
+            sequence: 7,
+            format,
+            confirmed: true,
+        });
+        let now = app.now_playing().unwrap();
+        assert_eq!(app.inferred_audio_format(&now), Some(format));
+        app.settings.bitrate = 96;
+        assert_eq!(
+            app.inferred_audio_format(&now),
+            Some(format),
+            "settings do not rewrite player evidence"
+        );
+        for mut preview in [now.clone(), now.clone(), now.clone(), now.clone()]
+            .into_iter()
+            .enumerate()
+        {
+            match preview.0 {
+                0 => preview.1.loading = true,
+                1 => preview.1.resuming = true,
+                2 => preview.1.local = false,
+                _ => preview.1.uri = "spotify:track:alternative".into(),
+            }
+            assert!(app.inferred_audio_format(&preview.1).is_none());
+        }
+        app.local.inferred_quality.as_mut().unwrap().confirmed = false;
+        assert!(app.inferred_audio_format(&now).is_none());
+        app.local.inferred_quality.as_mut().unwrap().confirmed = true;
+        app.local.track_sequence += 1;
+        assert!(app.inferred_audio_format(&now).is_none());
+        app.local.track_sequence = 7;
+        app.local_transfer_sequence = Some(7);
+        assert!(app.inferred_audio_format(&now).is_none());
+        app.local_transfer_sequence = None;
+        app.local.error = Some("sink failed".into());
+        assert!(app.inferred_audio_format(&now).is_none());
+        app.local.error = None;
+        app.local.loading = true;
+        assert!(app.inferred_audio_format(&now).is_none());
+        app.local.loading = false;
+        app.local.replay_pending = true;
+        assert!(app.inferred_audio_format(&now).is_none());
+        app.local.replay_pending = false;
+        app.local.playback = Playback::Paused;
+        assert_eq!(app.inferred_audio_format(&now), Some(format));
+        app.local = LocalState::default();
+        assert!(
+            app.inferred_audio_format(&now).is_none(),
+            "a new engine has no inherited evidence"
+        );
+        app.backend.shutdown();
     }
 
     fn headless_app() -> App {

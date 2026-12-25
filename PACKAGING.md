@@ -165,6 +165,92 @@ packaging carry an `Assisted-by:` trailer naming the tool and model, with a
 person responsible for them: commits that change the spec or this build
 carry one.
 
+## Stable signing for local macOS builds
+
+macOS associates Keychain access with an application's signing identity. The
+ad-hoc signature used by an unconfigured local build identifies that particular
+binary, so a changed build can prompt again. To reuse an existing certificate
+and private key in your unlocked keychain, configure its exact public SHA-1
+fingerprint once. This build tooling requires Python 3:
+
+```sh
+security find-identity -v -p codesigning
+python3 packaging/macos/signing.py configure YOUR_40_DIGIT_CERTIFICATE_SHA1
+bash packaging/macos/bundle.sh target/release/spotifast dist/Spotifast.app VERSION
+```
+
+The configure command tests signing and verification before atomically saving
+only the public fingerprint, with mode `0600`, in
+`~/Library/Application Support/spotifast-build/macos-signing-identity`.
+It never creates or exports a private key, changes keychain access lists, or
+changes certificate trust. A system request to use the existing signing key
+must be answered by the person operating the Mac. Cancelling leaves the old
+profile intact. `SPOTIFAST_SIGNING_PROFILE` overrides the profile file path for
+isolated tests or a separate build profile. The profile is data, never shell
+code: exactly 40 hexadecimal digits, optionally followed by one LF newline.
+Links, unreadable files and malformed profiles are errors.
+
+A nonempty `CODESIGN_IDENTITY` takes priority, retaining the existing Developer
+ID signing options. An empty value means unset; `-` explicitly requests ad-hoc
+signing. Without an explicit identity, any nonempty `CI` value, including
+`false`, ignores the local profile. Otherwise, a configured profile selects
+that exact existing identity, without a network timestamp. An absent profile
+keeps the previous ad-hoc default. An unavailable or expired configured
+certificate, a locked keychain or a signing/verification error stops the build;
+it never silently changes a configured local build back to ad-hoc signing.
+Each bundle build resolves its identity once and revalidates that same identity
+before signing, even if the profile changes or disappears during the build.
+The bundle is built and verified in a private sibling directory before it
+replaces the output. A failed publication restores the old output when
+possible; if the process is killed, a sibling `.APPNAME.previous-*` directory
+retains the previous bundle for recovery.
+
+Keep the same certificate and `rocks.spotifast.Spotifast` bundle identifier
+across local updates. Moving from ad-hoc signing can require one initial
+Keychain authorization. Certificate expiry or an explicit change of fingerprint
+requires a new signing and access check, and may require authorization again.
+Run `configure` explicitly to select a renewed certificate. A development or
+self-signed identity does not notarize the app or provide Developer ID
+distribution approval.
+
+**Use this profile for manual local updates.** The integrated updater requires
+any installation carrying a signing team, including Apple Development, to be
+replaced by the same team and to pass macOS's launch assessment. Releases
+signed by another team or with an ad-hoc signature will be rejected; even a
+same-team development build may fail assessment. The profile affects this
+packager only, not downloaded releases. It does not re-sign downloads or
+relax the updater's publisher-signature, team or assessment checks.
+
+For a one-time signing change to an installed app, copy the **entire bundle**
+to a private staging directory with `ditto`, sign that copy with
+`python3 packaging/macos/signing.py sign STAGED/Spotifast.app`, verify it, then
+replace the closed app while retaining a complete recoverable backup. Do not
+rebuild its resources from a different source checkout. Keep user settings,
+caches and Spotify credentials outside the bundle unchanged.
+
+Run the portable packaging behavior suite with:
+
+```sh
+python3 packaging/macos/test-signing.py
+```
+
+On a Mac with an unlocked keychain and an existing signing identity, opt in
+to the native test by passing its public fingerprint:
+
+```sh
+SPOTIFAST_TEST_SIGNING_IDENTITY=YOUR_40_DIGIT_CERTIFICATE_SHA1 \
+  python3 packaging/macos/test-signing.py
+```
+
+It signs two different fixture builds with the same identifier, verifies their
+cross-matching designated requirements, and has the second read a dummy item
+created by the first using the default creating-app access policy. The fixture
+disables Keychain interaction, so it fails rather than opening a permission
+dialog. A third build with an unrelated ad-hoc identity must be denied access.
+The test deletes its uniquely named dummy item afterward and never reads a
+Spotify grant. A cleanup failure is reported without hiding an earlier failure. This checks continuity for that identity, not migration from an
+ad-hoc build or certificate renewal.
+
 ## Automatic macOS notarization
 
 The macOS release job builds the app first, then selects

@@ -231,6 +231,7 @@ python3 .github/scripts/check-dependency-sources.py
 python3 .github/scripts/check-review-evidence.py
 python3 .github/scripts/check-new-settings.py --base origin/main
 python3 packaging/test-launchers.py
+python3 packaging/macos/test-signing.py
 cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo clippy --locked --all-targets --all-features -- -D warnings

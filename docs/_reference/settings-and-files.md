@@ -90,6 +90,14 @@ protection reduces exposure from copying ordinary application files. It does
 not protect a usable session from arbitrary code running as the same user;
 Linux protection also depends on the desktop keyring's configuration.
 
+On macOS, replacing a locally built app with a different ad-hoc signature can
+prompt for Keychain access again. Reusing a stable signing identity across local
+builds preserves its code identity; moving to that identity can require an
+initial authorization. See the “Stable signing for local macOS builds” section
+of `PACKAGING.md` in the source checkout for the local build profile and its
+manual-update limits.
+The profile does not change stored Spotify grants or their access policy.
+
 On Linux, enable and unlock a Secret Service provider such as GNOME Keyring or
 KWallet to remember a new sign-in. Flatpak is allowed to talk to
 `org.freedesktop.secrets` for this purpose. An unavailable or locked store

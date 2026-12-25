@@ -93,6 +93,10 @@ Spotify lyrics without changing players.
 | **Other Linux** | Find Flatpak, AppImage, Nix, and other options on the [Download page](https://spotifast.rocks/download/#linux). |
 | **From source** | Follow [Build from source](https://spotifast.rocks/getting-started/#build-from-source) for dependencies and commands. |
 
+For local Mac builds, [reuse a stable signing identity](PACKAGING.md#stable-signing-for-local-macos-builds)
+to preserve Keychain authorization across local updates. This path uses manual
+local updates and does not replace Developer ID signing for distribution.
+
 ## Start listening
 
 1. Register Spotifast with Spotify, as the sign-in screen shows: in the
